@@ -4,6 +4,28 @@
 
 A lightweight open-source PredatorSense alternative for the **Acer Predator Helios Neo 16 (PHN16-72, i9-14900HX)**: CPU power limits, performance modes, fans, keyboard lighting, a monitoring widget and an "Anti-cat" input lock. C#, .NET, WPF. The UI is currently in Russian.
 
+## Screenshots
+
+### Keyboard lighting per profile
+
+![Keyboard lighting per profile](screens/PGuard1.png)
+
+### Custom fan curves
+
+![Custom fan curves](screens/PGuard3.png)
+
+### Power source, mode key and other settings
+
+![Power source, mode key and other settings](screens/PGuard4.png)
+
+### Desktop widget
+
+![Desktop widget](screens/PGuard5.png)
+
+### Anti-cat
+
+![Anti-cat](screens/PGuard6.png)
+
 ## The problem
 
 It started as a port of [takaok5's PredatorGuard](https://github.com/takaok5/PHN16-72-BSOD-Fix), part of a BSOD fix toolkit for this laptop. According to its author, PredatorSense rewrites the CPU power limit register (MSR 0x610) at runtime, which conflicts with Windows power management (`intelppm.sys`). The fix is to write safe PL1/PL2 values and set the hardware LOCK bit, so nothing can change them until reboot. The original author notes that a newer BIOS fixes the `intelppm` conflict, so update your BIOS first.
