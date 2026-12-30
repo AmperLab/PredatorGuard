@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <RootNamespace>PredatorGuard</RootNamespace>
+    <AssemblyName>PredatorGuard</AssemblyName>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PlatformTarget>x64</PlatformTarget>
+    <InvariantGlobalization>true</InvariantGlobalization>
+
+    <!-- Publish: один самодостаточный exe, .NET на целевой машине не нужен.
+         NativeAOT выключен: System.Management (WMI для Acer) с ним не работает.
+         Простой демона не нагружает CPU: он спит на событиях. -->
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>true</SelfContained>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <PublishTrimmed>false</PublishTrimmed>
+    <DebugType>embedded</DebugType>
+
+    <Version>2.6.0</Version>
+    <AssemblyVersion>2.6.0.0</AssemblyVersion>
+    <FileVersion>2.6.0.0</FileVersion>
+    <Description>Power-limit lock tool for Acer Predator PHN16-72 (PawnIO, no WinRing0)</Description>
+    <Platforms>AnyCPU;x64</Platforms>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.Management" Version="9.0.0" />
+  </ItemGroup>
+
+  <!-- Подписанный модуль PawnIO IntelMSR (namazso/PawnIO.Modules, LGPL-2.1) вшит в exe.
+       Файл IntelMSR.bin рядом с exe (если есть) имеет приоритет — так модуль можно обновить без пересборки. -->
+  <ItemGroup>
+    <EmbeddedResource Include="Modules\IntelMSR.bin" LogicalName="PredatorGuard.IntelMSR.bin" />
+  </ItemGroup>
+</Project>
