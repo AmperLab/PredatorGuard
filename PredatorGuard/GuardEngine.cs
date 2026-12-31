@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using PredatorGuard.Acer;
 using PredatorGuard.Hardware;
 using PredatorGuard.Power;
 
@@ -15,16 +16,19 @@ namespace PredatorGuard;
 /// </summary>
 public sealed class GuardEngine(IntelMsr msr)
 {
+    /// <summary>Для проверки: записать PL1/PL2, не взводя LOCK.</summary>
+    public bool NoLock { get; init; }
+
     // ─────────────────────────────────────────── Apply ───
 
-    public int Apply(PowerProfile profile, bool applyPlan, bool force, PowerProfile? batteryProfile = null)
+    /// <param name="plan">EPP и частота от сети; null — значения режима Acer, который соответствует профилю.</param>
+    public int Apply(PowerProfile profile, bool applyPlan, bool force, PowerProfile? batteryProfile = null, PowerProfile? plan = null)
     {
+        plan ??= ModePlan.For(ModePlan.ModeFor(profile), profile);
+
         Log.Line($"── Профиль: {profile.Name} ─────────────────────────────");
         Log.Line($"  PL1: {profile.PL1Watts:F1} W   PL2: {profile.PL2Watts:F1} W");
-        Log.Line($"  Speed Shift: мин. {profile.MinRatio}x … макс. {profile.MaxRatio}x, EPP={profile.EPP} ({profile.EppPercent} %)");
-        Log.Line(profile.TurboMaxRatio > 0
-            ? $"  Потолок турбо: {profile.TurboMaxRatio}x ({profile.TurboMaxRatio / 10.0:F1} ГГц)"
-            : "  Потолок турбо: сток");
+        Log.Line($"  Speed Shift: EPP {plan.EppPercent} %, потолок {(plan.MaxFrequencyMHz == 0 ? "сток" : $"{plan.MaxFrequencyMHz} МГц")}");
         Log.Line();
 
         if (!PreflightChecks(force, out var units))
@@ -43,13 +47,13 @@ public sealed class GuardEngine(IntelMsr msr)
         {
             try
             {
-                var dcProfile = batteryProfile ?? profile;
-                var result = PowerPlan.Apply(profile, dcProfile);
+                var dcProfile = batteryProfile ?? plan;
+                var result = PowerPlan.Apply(plan, dcProfile);
                 string where = result.Target == PowerPlan.Target.OwnScheme
                     ? $"схема «{PowerPlan.OwnSchemeName}» активирована"
                     : $"изменена активная схема «{PowerPlan.GetSchemeName(result.Scheme)}» (свою создать не удалось)";
-                Log.Ok($"[2/5] Speed Shift: от сети EPP {profile.EppPercent} %, от батареи EPP {dcProfile.EppPercent} % ({dcProfile.Name}); мин. {profile.MinStatePercent} %, P- и E-ядра — {where}");
-                Log.Ok($"[3/5] Потолок частоты: от сети {profile.MaxFrequencyMHz} МГц, от батареи {dcProfile.MaxFrequencyMHz} МГц (PROCFREQMAX/PROCFREQMAX1){StockTurboNote()}");
+                Log.Ok($"[2/5] Speed Shift: от сети EPP {plan.EppPercent} %, от батареи EPP {dcProfile.EppPercent} % ({dcProfile.Name}); мин. {plan.MinStatePercent} %, P- и E-ядра — {where}");
+                Log.Ok($"[3/5] Потолок частоты: от сети {plan.MaxFrequencyMHz} МГц, от батареи {dcProfile.MaxFrequencyMHz} МГц (PROCFREQMAX/PROCFREQMAX1){StockTurboNote()}");
             }
             catch (Exception ex)
             {
@@ -75,6 +79,12 @@ public sealed class GuardEngine(IntelMsr msr)
             return 1;
         }
 
+        if (NoLock)
+        {
+            Log.Line("Записано без LOCK: лимиты можно менять на ходу.");
+            return errors == 0 ? 0 : 1;
+        }
+
         bool locked = PowerLimit.IsLocked(final);
         bool matches = PowerLimit.Matches(final, profile.BuildLockedPowerLimit());
         Log.Line();
@@ -96,6 +106,7 @@ public sealed class GuardEngine(IntelMsr msr)
     private bool WritePowerLimitLocked(PowerProfile profile, RaplUnits units)
     {
         ulong expected = profile.BuildLockedPowerLimit();
+        if (NoLock) expected &= ~PowerLimit.LockBit;
 
         if (!msr.TryRead(IntelMsr.MSR_PKG_POWER_LIMIT, out ulong current, out int err))
         {
@@ -129,7 +140,7 @@ public sealed class GuardEngine(IntelMsr msr)
             return false;
         }
 
-        if (!PowerLimit.IsLocked(verify))
+        if (!NoLock && !PowerLimit.IsLocked(verify))
         {
             Log.Error("[4/5] Бит LOCK не применился (возможно, регистр контролирует BIOS / гипервизор).");
             return false;
@@ -141,7 +152,7 @@ public sealed class GuardEngine(IntelMsr msr)
             return false;
         }
 
-        Log.Ok($"[4/5] MSR 0x610 = 0x{verify:X16} — PL1 {profile.PL1Watts:F0} W / PL2 {profile.PL2Watts:F0} W, LOCKED");
+        Log.Ok($"[4/5] MSR 0x610 = 0x{verify:X16} — PL1 {profile.PL1Watts:F0} W / PL2 {profile.PL2Watts:F0} W, {(NoLock ? "без LOCK" : "LOCKED")}");
         return true;
     }
 
@@ -242,6 +253,41 @@ public sealed class GuardEngine(IntelMsr msr)
 
     public bool IsLocked() =>
         msr.TryRead(IntelMsr.MSR_PKG_POWER_LIMIT, out ulong v) && PowerLimit.IsLocked(v);
+
+    // ─────────────────────────────────────────── Monitor ───
+
+    /// <summary>Раз в секунду читает 0x610 и потребление: видно, переписывает ли кто-то лимиты. Выход — Ctrl+C.</summary>
+    public int Monitor()
+    {
+        var units = msr.TryRead(IntelMsr.MSR_RAPL_POWER_UNIT, out ulong u) ? RaplUnits.FromMsr(u) : RaplUnits.Default;
+        ulong last = 0, energy = 0;
+        var sw = Stopwatch.StartNew();
+        double peak = 0;
+
+        for (int tick = 0; ; tick++)
+        {
+            if (!msr.TryRead(IntelMsr.MSR_PKG_POWER_LIMIT, out ulong pl) ||
+                !msr.TryRead(IntelMsr.MSR_PKG_ENERGY_STATUS, out ulong e))
+                return 1;
+
+            double watts = tick == 0 ? 0 : ((e - energy) & 0xFFFF_FFFF) * units.EnergyUnit / sw.Elapsed.TotalSeconds;
+            energy = e;
+            sw.Restart();
+            peak = Math.Max(peak, watts);
+
+            if (pl != last)
+            {
+                Log.Warn($"{DateTime.Now:HH:mm:ss} 0x610 = 0x{pl:X16}  PL1 {PowerLimit.Describe((uint)pl, units)}  PL2 {PowerLimit.Describe((uint)(pl >> 32), units)}");
+                last = pl;
+            }
+            if (tick % 10 == 9)
+            {
+                Log.Line($"{DateTime.Now:HH:mm:ss} пик за 10 с: {peak:F0} Вт");
+                peak = 0;
+            }
+            Thread.Sleep(1000);
+        }
+    }
 
     // ─────────────────────────────────────────── Unlock ───
 

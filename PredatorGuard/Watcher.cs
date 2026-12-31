@@ -101,12 +101,13 @@ public static class Watcher
 
         using (msr)
         {
-            var engine = new GuardEngine(msr);
+            var engine = new GuardEngine(msr) { NoLock = options.NoLock };
             bool enforcePlan = !options.LockOnly && !options.NoPlan && !options.NoEnforcePlan;
 
-            ApplyOnce(engine, options);
+            ApplyOnce(engine, options);   // лимиты и LOCK — сразу; EPP и частоту затем уточнит режим Acer
 
-            using var acer = AcerSession.TryStart(options);
+            using var acer = AcerSession.TryStart(options, msr);
+            using var clamp = acer is not null ? new PowerClampWatch(msr, acer) : null;
             using var power = PowerEvents.TryStart();
             using var never = new ManualResetEvent(false);
 
@@ -169,7 +170,7 @@ public static class Watcher
                     }
 
                     if (recheck)
-                        CheckLockAndPlan(engine, options, enforcePlan, ref consecutiveFailures, cts.Token);
+                        CheckLockAndPlan(engine, options, acer, enforcePlan, ref consecutiveFailures, cts.Token);
                 }
                 catch (Exception ex)
                 {
@@ -183,13 +184,17 @@ public static class Watcher
         return 0;
     }
 
-    private static void CheckLockAndPlan(GuardEngine engine, Options options, bool enforcePlan,
+    private static void CheckLockAndPlan(GuardEngine engine, Options options, AcerSession? acer, bool enforcePlan,
         ref int consecutiveFailures, CancellationToken token)
     {
-        if (!engine.IsLocked())
+        if (options.NoLock)
+        {
+            acer?.SyncLimits();
+        }
+        else if (!engine.IsLocked())
         {
             Log.Warn("Блокировка MSR 0x610 пропала (выход из сна/гибернации или сброс) — применяю заново.");
-            int rc = ApplyOnce(engine, options);
+            int rc = ApplyOnce(engine, options, acer?.CurrentPlan());
             consecutiveFailures = rc == 0 ? 0 : consecutiveFailures + 1;
 
             // Не спамить лог, если блокировка не встаёт вообще (напр. гипервизор режет запись)
@@ -201,13 +206,18 @@ public static class Watcher
             }
         }
 
-        if (enforcePlan && PowerPlan.SchemeExists(PowerPlan.OwnScheme))
+        if (enforcePlan && acer is not null)
+        {
+            acer.SyncPlan();
+        }
+        else if (enforcePlan && PowerPlan.SchemeExists(PowerPlan.OwnScheme))
         {
             Guid active = PowerPlan.GetActiveScheme();
             if (active != PowerPlan.OwnScheme)
             {
                 Log.Warn($"Схема питания сменена на «{PowerPlan.GetSchemeName(active)}» — возвращаю «{PowerPlan.OwnSchemeName}».");
-                PowerPlan.Apply(options.Profile, options.BatteryPlanProfile ?? options.Profile);
+                var plan = ModePlan.For(ModePlan.ModeFor(options.Profile), options.Profile);
+                PowerPlan.Apply(plan, options.BatteryPlanProfile ?? plan);
             }
         }
     }
@@ -252,8 +262,8 @@ public static class Watcher
         }
     }
 
-    private static int ApplyOnce(GuardEngine engine, Options options) =>
+    private static int ApplyOnce(GuardEngine engine, Options options, PowerProfile? plan = null) =>
         options.LockOnly
             ? engine.LockOnly()
-            : engine.Apply(options.Profile, !options.NoPlan, options.Force, options.BatteryPlanProfile);
+            : engine.Apply(options.Profile, !options.NoPlan, options.Force, options.BatteryPlanProfile, plan);
 }

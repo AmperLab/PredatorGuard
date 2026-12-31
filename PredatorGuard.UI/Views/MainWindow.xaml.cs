@@ -157,6 +157,8 @@ public partial class MainWindow : Window
         NavList.Items.Add(new ListBoxItem { Content = "Общие", Tag = "general", Margin = new Thickness(0, 14, 0, 0) });
         NavList.Items.Add(new ListBoxItem { Content = "Виджет", Tag = "widget" });
         NavList.Items.Add(new ListBoxItem { Content = "Анти-кот", Tag = "anticat" });
+        NavList.Items.Add(new ListBoxItem { Content = "Самотест", Tag = "selftest" });
+        NavList.Items.Add(new ListBoxItem { Content = "Карта ядер", Tag = "coremap" });
 
         ListBoxItem? selected = NavList.Items.OfType<ListBoxItem>().FirstOrDefault(i => (string)i.Tag == _page)
                                 ?? NavList.Items.OfType<ListBoxItem>().FirstOrDefault();
@@ -175,7 +177,7 @@ public partial class MainWindow : Window
         ShowPage();
     }
 
-    private bool IsProfilePage => _page is not ("general" or "widget" or "anticat");
+    private bool IsProfilePage => _page is not ("general" or "widget" or "anticat" or "selftest" or "coremap");
 
     private void ShowPage()
     {
@@ -184,6 +186,9 @@ public partial class MainWindow : Window
         WidgetPanel.Visibility = _page == "widget" ? Visibility.Visible : Visibility.Collapsed;
 
         ShowAntiCat(_page == "anticat");
+        ShowSelfTest(_page == "selftest");
+        ShowCoreMap(_page == "coremap");
+        ShowCpuCard(_page == CpuPage);
 
         _loading = true;
         if (IsProfilePage) LoadProfileUi(_page);

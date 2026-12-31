@@ -1,4 +1,5 @@
 using System.Text.Json;
+using PredatorGuard.Acer;
 using PredatorGuard.Shared;
 
 namespace PredatorGuard;
@@ -33,11 +34,30 @@ public sealed class SettingsStore
 
         bool isNew = loaded is null;
         loaded ??= Seed(options);
+        bool migrated = Migrate(loaded, options);
         loaded.Normalize();
         Current = loaded;
 
-        if (isNew)
+        if (isNew || migrated)
             Save(Current);
+    }
+
+    /// <summary>
+    /// Версия 1: -p performance раньше не включал режим Performance в прошивке, и ноутбук оставался в том режиме,
+    /// с которым загрузился. Один раз подставляем режим; потом «не переключать» из интерфейса уважается.
+    /// </summary>
+    private static bool Migrate(AppSettings settings, Options options)
+    {
+        if (settings.SettingsVersion >= 1)
+            return false;
+
+        settings.SettingsVersion = 1;
+        if (settings.AcProfile is null && !options.LockOnly)
+        {
+            settings.AcProfile = (options.AcThermal ?? ModePlan.ModeFor(options.Profile)).ToString();
+            Log.Info($"Режим Acer от сети не был задан — выбран {settings.AcProfile} (меняется в «Общие»).");
+        }
+        return true;
     }
 
     private static AppSettings Seed(Options options) => new()

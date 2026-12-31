@@ -1,5 +1,7 @@
+using System.ComponentModel;
 using System.Globalization;
 using PredatorGuard.Animations;
+using PredatorGuard.Hardware;
 using PredatorGuard.Power;
 using PredatorGuard.Shared;
 
@@ -7,7 +9,7 @@ namespace PredatorGuard.Acer;
 
 /// <summary>
 /// Единая точка смены профиля Acer: переключает профиль в прошивке и применяет настройки этого профиля
-/// (подсветка, вентиляторы). Источники смены: кнопка режима, смена питания, приложение (IPC).
+/// (процессор, подсветка, вентиляторы). Источники смены: кнопка режима, смена питания, приложение (IPC).
 /// </summary>
 internal sealed class ProfileManager : IDisposable
 {
@@ -17,6 +19,8 @@ internal sealed class ProfileManager : IDisposable
     private readonly Options _options;
     private readonly FanCurveController _fans;
     private readonly AnimationEngine _engine;
+    private readonly PackageLimits _limits;
+    private bool _cpuHeld;   // идёт тест: лимиты и частоту временно задаёт он
     private readonly object _sync = new();
 
     public event Action<ProfileChangedDto>? ProfileChanged;
@@ -30,13 +34,14 @@ internal sealed class ProfileManager : IDisposable
 
     public void PostKey(int zone) => _engine.PostKey(zone);
 
-    public ProfileManager(AcerGaming gaming, SettingsStore store, Options options)
+    public ProfileManager(AcerGaming gaming, SettingsStore store, Options options, IntelMsr msr)
     {
         _gaming = gaming;
         _lighting = new AcerLighting(gaming);
         _store = store;
         _options = options;
         _fans = new FanCurveController(gaming);
+        _limits = new PackageLimits(msr);
         _engine = new AnimationEngine(_lighting, () => _store.Current.AnimationDebug);
         _engine.NeedsKeysChanged += needs => NeedsKeysChanged?.Invoke(needs);
     }
@@ -48,14 +53,17 @@ internal sealed class ProfileManager : IDisposable
     }
 
     /// <summary>Переключить профиль в прошивке, применить его настройки и оповестить подписчиков.</summary>
-    public void Apply(ThermalProfile profile, string source)
+    /// <returns>Режим, который прошивка включила на самом деле.</returns>
+    public ThermalProfile Apply(ThermalProfile profile, string source)
     {
+        ThermalProfile actual;
         lock (_sync)
         {
-            _gaming.SetProfile(profile, _store.Current.AllowTurbo);
-            ApplyProfileConfig(profile);
+            actual = _gaming.SetProfile(profile, _store.Current.AllowTurbo);
+            ApplyProfileConfig(actual);
         }
-        ProfileChanged?.Invoke(BuildEvent(profile, source));
+        ProfileChanged?.Invoke(BuildEvent(actual, source));
+        return actual;
     }
 
     /// <summary>Применить настройки текущего профиля заново (после сохранения настроек / при старте демона).</summary>
@@ -92,9 +100,170 @@ internal sealed class ProfileManager : IDisposable
     private void ApplyProfileConfig(ThermalProfile profile)
     {
         var cfg = _store.Current.GetProfile(profile.ToString());
+        if (!_cpuHeld)
+        {
+            ApplyLimits(profile);
+            ApplyPlan(profile);
+        }
         ApplyLighting(cfg.Lighting, force: false);
         ApplyFans(cfg.Fans);
     }
+
+    // ── Процессор: лимиты мощности (только с --no-lock) ──────────────────────
+
+    /// <summary>Лимиты можно менять на ходу: программа запущена с --no-lock и регистр не заблокирован.</summary>
+    public bool LimitsAdjustable => _options.NoLock && !_options.LockOnly && !_limits.IsLocked;
+
+    /// <summary>Что должно быть в MSR 0x610 для режима. Без своих значений — профиль из -p: заводской лимит режима ниже и действует он.</summary>
+    public ulong ExpectedLimits(ThermalProfile mode)
+    {
+        var cfg = _store.Current.GetProfile(mode.ToString());
+        return cfg.CpuPl1Watts is { } pl1
+            ? PackageLimits.Encode(pl1, cfg.CpuPl2Watts ?? pl1)
+            : _options.Profile.BuildLockedPowerLimit() & ~PowerLimit.LockBit;
+    }
+
+    private void ApplyLimits(ThermalProfile mode)
+    {
+        if (!_options.NoLock || _options.LockOnly)
+            return;
+
+        ulong expected = ExpectedLimits(mode);
+        if (_limits.Matches(expected))
+            return;
+
+        switch (_limits.Write(expected))
+        {
+            case LimitResult.Ok:
+                Log.Ok($"Лимиты CPU ({mode}): PL1 {(expected & 0x7FFF) / 8} Вт, PL2 {((expected >> 32) & 0x7FFF) / 8} Вт.");
+                break;
+            case LimitResult.Locked:
+                Log.Warn("Лимиты CPU заблокированы прежним запуском — изменятся после перезагрузки.");
+                break;
+            default:
+                Log.Error("Лимиты CPU не записались.");
+                break;
+        }
+    }
+
+    /// <summary>Вернуть лимиты, если их изменила другая программа.</summary>
+    public void SyncLimits()
+    {
+        lock (_sync)
+        {
+            if (!_cpuHeld && Current() is { } mode)
+                ApplyLimits(mode);
+        }
+    }
+
+    /// <summary>Заново применить лимиты и частоту текущего режима (после тестов и смены настроек CPU).</summary>
+    public void ReapplyCpu()
+    {
+        lock (_sync)
+        {
+            if (Current() is not { } mode)
+                return;
+            ApplyLimits(mode);
+            ApplyPlan(mode);
+        }
+    }
+
+    /// <summary>На время теста не возвращать лимиты и частоту из настроек: иначе редкая проверка сбила бы замер.</summary>
+    public void HoldCpu()
+    {
+        lock (_sync)
+        {
+            if (_options.LockOnly || _options.NoPlan || _options.NoEnforcePlan && IsForeignScheme())
+                throw new InvalidOperationException("Тесту нужно менять частоту, а программе запрещено трогать схему питания (--lock-only, --no-plan или --no-enforce-plan).");
+            _cpuHeld = true;
+        }
+    }
+
+    public void ReleaseCpu()
+    {
+        lock (_sync)
+        {
+            if (!_cpuHeld)
+                return;
+            _cpuHeld = false;
+            ReapplyCpu();
+        }
+    }
+
+    /// <summary>Временный потолок частоты на время теста, МГц (0 — без ограничения). Вернёт <see cref="ReleaseCpu"/>.</summary>
+    public void ApplyTestFrequency(ThermalProfile mode, int mhz)
+    {
+        lock (_sync)
+        {
+            var plan = PlanFor(mode) with { MaxRatio = (byte)(mhz / 100), TurboMaxRatio = 0 };
+            PowerPlan.Apply(plan, _options.BatteryPlanProfile ?? plan);
+        }
+    }
+
+    // ── Процессор: EPP и потолок частоты ─────────────────────────────────────
+
+    /// <summary>Настройки процессора Windows (от сети) для режима Acer.</summary>
+    private PowerProfile PlanFor(ThermalProfile mode) =>
+        ModePlan.For(mode, _options.Profile, _store.Current.GetProfile(mode.ToString()));
+
+    /// <summary>То же для текущего режима; null — режим прочитать не удалось.</summary>
+    public PowerProfile? CurrentPlan() => Current() is { } mode ? PlanFor(mode) : null;
+
+    private void ApplyPlan(ThermalProfile mode)
+    {
+        if (_options.LockOnly || _options.NoPlan)
+            return;
+
+        try
+        {
+            if (_options.NoEnforcePlan && IsForeignScheme())
+                return;   // пользователь сам выбрал другую схему и просил её не трогать
+
+            var plan = PlanFor(mode);
+            PowerPlan.Apply(plan, _options.BatteryPlanProfile ?? plan);
+            Log.Ok($"Процессор ({mode}): от сети EPP {plan.EppPercent} %, {FrequencyText(plan)}");
+        }
+        catch (Win32Exception ex)
+        {
+            Log.Error($"Схема электропитания ({mode}): {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Редкая проверка: вернуть схему, если её сменили или её значения не соответствуют режиму
+    /// (режим переключили из консоли, схему перезаписала другая программа).
+    /// EPP проверяем, только если он задан в settings.json: иначе его может подстраивать Intel DTT,
+    /// и мы каждые 5 минут переписывали бы его значение, а он — наше.
+    /// </summary>
+    public void SyncPlan()
+    {
+        lock (_sync)
+        {
+            if (_cpuHeld || Current() is not { } mode)
+                return;
+
+            var plan = PlanFor(mode);
+            Guid active = PowerPlan.GetActiveScheme();
+            bool eppIsUserSet = _store.Current.GetProfile(mode.ToString()).CpuEppPercent is not null;
+            uint? epp = PowerPlan.Read(active, PowerPlan.PerfEpp1).Ac;
+            bool actual = !IsForeignScheme()
+                          && (!eppIsUserSet || epp == plan.EppPercent)
+                          && PowerPlan.Read(active, PowerPlan.ProcFreqMax1).Ac == plan.MaxFrequencyMHz;
+            if (actual)
+                return;
+
+            Log.Warn($"Схема «{PowerPlan.GetSchemeName(active)}» не соответствует режиму {mode} " +
+                     $"(EPP {epp} %, макс. {PowerPlan.Read(active, PowerPlan.ProcFreqMax1).Ac} МГц) — применяю заново.");
+            ApplyPlan(mode);
+        }
+    }
+
+    // своей схемы может не быть (политика запретила создать) — тогда значения пишутся в активную, и она не «чужая»
+    private static bool IsForeignScheme() =>
+        PowerPlan.GetActiveScheme() != PowerPlan.OwnScheme && PowerPlan.SchemeExists(PowerPlan.OwnScheme);
+
+    private static string FrequencyText(PowerProfile plan) =>
+        plan.MaxFrequencyMHz == 0 ? "частота без ограничения" : $"до {plan.MaxFrequencyMHz} МГц";
 
     // ── Подсветка ────────────────────────────────────────────────────────────
 
@@ -231,10 +400,11 @@ internal sealed class ProfileManager : IDisposable
             power == PowerSource.Battery ? "Питание: от батареи" : "Питание: от сети",
         };
 
-        if (!_options.LockOnly)
+        if (!_options.LockOnly && !_options.NoPlan)
         {
-            var plan = power == PowerSource.Battery ? (_options.BatteryPlanProfile ?? _options.Profile) : _options.Profile;
-            lines.Add($"Windows: EPP {plan.EppPercent} %, до {plan.MaxFrequencyMHz} МГц");
+            var modePlan = PlanFor(profile);
+            var plan = power == PowerSource.Battery ? (_options.BatteryPlanProfile ?? modePlan) : modePlan;
+            lines.Add($"Windows: EPP {plan.EppPercent} %, {FrequencyText(plan)}");
         }
 
         return new ProfileChangedDto

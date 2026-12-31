@@ -30,6 +30,11 @@ public static class IpcCommands
     public const string SetWidgetPosition = "setWidgetPosition";
     public const string KeyZone = "keyZone";
     public const string GetAnimations = "getAnimations";
+    public const string StartTest = "startTest";
+    public const string StopTest = "stopTest";
+    public const string GetTest = "getTest";
+    /// <summary>Вернуть заводские лимиты и частоту CPU для режима.</summary>
+    public const string FactoryCpu = "factoryCpu";
 }
 
 public static class IpcEvents
@@ -65,6 +70,8 @@ public sealed class StateDto
     public string PowerSource { get; set; } = "Unknown";
     /// <summary>Запущена анимация, которой нужны события клавиш (агент тогда присылает зоны нажатий).</summary>
     public bool AnimationNeedsKeys { get; set; }
+    /// <summary>Лимиты мощности можно менять на ходу (запуск с --no-lock, и регистр не заблокирован).</summary>
+    public bool LimitsAdjustable { get; set; }
 }
 
 public sealed class SensorsDto
@@ -98,6 +105,77 @@ public sealed class AnimationInfoDto
     public string Title { get; set; } = "";
     public string Description { get; set; } = "";
     public Dictionary<string, string> Parameters { get; set; } = new();
+}
+
+public static class TestKind
+{
+    public const string SelfTest = "selftest";
+    public const string Tune = "tune";
+    public const string CoreMap = "coremap";
+}
+
+public static class TestStatus
+{
+    public const string Idle = "idle";
+    public const string Running = "running";
+    public const string Done = "done";
+    public const string Cancelled = "cancelled";
+    public const string Failed = "failed";
+}
+
+public static class TestLevel
+{
+    public const string Ok = "ok";
+    public const string Info = "info";
+    public const string Warn = "warn";
+    public const string Bad = "bad";
+}
+
+public sealed class TestFinding
+{
+    public string Level { get; set; } = TestLevel.Info;
+    public string Text { get; set; } = "";
+}
+
+/// <summary>P-ядро или кластер из четырёх E-ядер на карте.</summary>
+public sealed class CoreDto
+{
+    public string Name { get; set; } = "";
+    public bool IsPCore { get; set; }
+    /// <summary>Место внутри своего блока: столбец от Uncore к iGPU и ряд (какой из рядов верхний — неизвестно).</summary>
+    public int Column { get; set; }
+    public int Row { get; set; }
+    /// <summary>Нагрев при работе в одиночку сверх остального кристалла, °C.</summary>
+    public double Rise { get; set; }
+    /// <summary>Во сколько раз этот нагрев больше, чем у типичного ядра того же вида.</summary>
+    public double Ratio { get; set; } = 1;
+    public int LoadTemp { get; set; }
+    public string Level { get; set; } = TestLevel.Ok;
+}
+
+public sealed class TestRequestDto
+{
+    public string Kind { get; set; } = "";
+}
+
+/// <summary>Ход и результат теста: самотеста, автоподстройки или карты ядер.</summary>
+public sealed class TestDto
+{
+    public string Kind { get; set; } = "";
+    public string Status { get; set; } = TestStatus.Idle;
+    public string Stage { get; set; } = "";
+    /// <summary>0..100</summary>
+    public int Progress { get; set; }
+    public double Watts { get; set; }
+    public int Temp { get; set; }
+    public int? FanRpm { get; set; }
+
+    /// <summary>Общая оценка — худшая из находок.</summary>
+    public string Level { get; set; } = TestLevel.Info;
+    public string Title { get; set; } = "";
+    public List<TestFinding> Findings { get; set; } = new();
+    public List<CoreDto> Cores { get; set; } = new();
+    public string ReportPath { get; set; } = "";
 }
 
 public sealed class SetProfileDto

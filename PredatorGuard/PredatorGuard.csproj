@@ -24,9 +24,9 @@
     <PublishTrimmed>false</PublishTrimmed>
     <DebugType>embedded</DebugType>
 
-    <Version>2.6.0</Version>
-    <AssemblyVersion>2.6.0.0</AssemblyVersion>
-    <FileVersion>2.6.0.0</FileVersion>
+    <Version>2.7.0</Version>
+    <AssemblyVersion>2.7.0.0</AssemblyVersion>
+    <FileVersion>2.7.0.0</FileVersion>
     <Description>Power-limit lock tool for Acer Predator PHN16-72 (PawnIO, no WinRing0)</Description>
     <Platforms>AnyCPU;x64</Platforms>
   </PropertyGroup>
@@ -39,5 +39,8 @@
        Файл IntelMSR.bin рядом с exe (если есть) имеет приоритет — так модуль можно обновить без пересборки. -->
   <ItemGroup>
     <EmbeddedResource Include="Modules\IntelMSR.bin" LogicalName="PredatorGuard.IntelMSR.bin" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Modules\IntelMCHBAR.bin" LogicalName="PredatorGuard.IntelMCHBAR.bin" />
   </ItemGroup>
 </Project>

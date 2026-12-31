@@ -1,5 +1,6 @@
 using System.Text.Json;
 using PredatorGuard.Animations;
+using PredatorGuard.Hardware;
 using PredatorGuard.Ipc;
 using PredatorGuard.Power;
 using PredatorGuard.Shared;
@@ -16,6 +17,7 @@ internal sealed class AcerSession : IDisposable
     private readonly AcerGaming _gaming;
     private readonly SettingsStore _store;
     private readonly ProfileManager _profiles;
+    private readonly TestRunner _tests;
     private IpcServer? _ipc;
     private ModeKeyListener? _keys;
     private long _lastKeyTick;
@@ -28,22 +30,23 @@ internal sealed class AcerSession : IDisposable
 
     public AutoResetEvent KeySignal { get; } = new(false);
 
-    private AcerSession(Options options, AcerGaming gaming, SettingsStore store)
+    private AcerSession(Options options, AcerGaming gaming, SettingsStore store, IntelMsr msr)
     {
         _options = options;
         _gaming = gaming;
         _store = store;
-        _profiles = new ProfileManager(gaming, store, options);
+        _profiles = new ProfileManager(gaming, store, options, msr);
+        _tests = new TestRunner(msr, gaming, _profiles, store, options);
         _restoreTimer = new Timer(_ => RestoreLighting());
     }
 
-    public static AcerSession? TryStart(Options options)
+    public static AcerSession? TryStart(Options options, IntelMsr msr)
     {
         try
         {
             var gaming = AcerGaming.Open();
             var store = new SettingsStore(options);
-            var session = new AcerSession(options, gaming, store);
+            var session = new AcerSession(options, gaming, store, msr);
             Log.Ok("Acer WMI подключён.");
             session.StartKeys();
             session.StartIpc();
@@ -126,8 +129,8 @@ internal sealed class AcerSession : IDisposable
                 var current = _gaming.GetProfile();
                 if (current != target)
                 {
-                    _profiles.Apply(target, source == PowerSource.Battery ? "battery" : "ac");
-                    Log.Ok($"Профиль Acer ({source}): {current} → {target}");
+                    var actual = _profiles.Apply(target, source == PowerSource.Battery ? "battery" : "ac");
+                    Log.Ok($"Профиль Acer ({source}): {current} → {actual}");
                     ScheduleRestore();
                     return;
                 }
@@ -142,6 +145,25 @@ internal sealed class AcerSession : IDisposable
 
         ScheduleRestore();
     }
+
+    public ThermalProfile? CurrentMode() => _profiles.Current();
+
+    /// <summary>Уведомление в углу экрана: мощность CPU ограничена прошивкой.</summary>
+    public void NotifyClamp(ThermalProfile mode, params string[] lines)
+    {
+        var message = _profiles.BuildEvent(mode, "limit");
+        message.Lines = [.. lines];
+        _ipc?.Broadcast(IpcEvents.ProfileChanged, message);
+    }
+
+    /// <summary>Настройки процессора для текущего режима (null — режим неизвестен).</summary>
+    public PowerProfile? CurrentPlan() => _profiles.CurrentPlan();
+
+    /// <summary>Вернуть лимиты мощности, если их изменила другая программа (режим --no-lock).</summary>
+    public void SyncLimits() => _profiles.SyncLimits();
+
+    /// <summary>Проверить, что схема питания соответствует режиму.</summary>
+    public void SyncPlan() => _profiles.SyncPlan();
 
     // Новое событие питания перезапускает отсчёт
     private void ScheduleRestore()
@@ -185,8 +207,8 @@ internal sealed class AcerSession : IDisposable
             int index = order.IndexOf(current);
             var next = order[(index + 1) % order.Count];
 
-            _profiles.Apply(next, "key");
-            Log.Ok($"Кнопка режима: {current} → {next}");
+            var actual = _profiles.Apply(next, "key");
+            Log.Ok($"Кнопка режима: {current} → {actual}");
         }
         catch (AcerWmiException ex)
         {
@@ -253,6 +275,7 @@ internal sealed class AcerSession : IDisposable
                     Profile = _profiles.Current()?.ToString() ?? "",
                     PowerSource = PowerEvents.GetCurrentSource().ToString(),
                     AnimationNeedsKeys = _profiles.NeedsKeys,
+                    LimitsAdjustable = _profiles.LimitsAdjustable,
                 };
 
             case IpcCommands.GetSettings:
@@ -266,6 +289,9 @@ internal sealed class AcerSession : IDisposable
                     settings.Widget ??= new WidgetSettings();
                     settings.Widget.Left = existing.Left;
                     settings.Widget.Top = existing.Top;
+                    settings.Profiles ??= new Dictionary<string, ProfileConfig>();
+                    foreach (string name in ProfileNames.All)
+                        settings.GetProfile(name).CopyCpuFrom(_store.Current.GetProfile(name));
                     _store.Replace(settings);
                     _profiles.Reapply();
                     _ipc?.Broadcast(IpcEvents.SettingsChanged, null);
@@ -301,6 +327,21 @@ internal sealed class AcerSession : IDisposable
                     return null;
                 }
 
+            case IpcCommands.StartTest:
+                _tests.Start(Read<TestRequestDto>(data).Kind);
+                return null;
+
+            case IpcCommands.StopTest:
+                _tests.Cancel();
+                return null;
+
+            case IpcCommands.GetTest:
+                return _tests.GetState(Read<TestRequestDto>(data).Kind);
+
+            case IpcCommands.FactoryCpu:
+                ResetCpu(Read<SetProfileDto>(data).Profile);
+                return null;
+
             case IpcCommands.PreviewLighting:
                 _profiles.PreviewLighting(Read<LightingConfig>(data));
                 return null;
@@ -308,6 +349,21 @@ internal sealed class AcerSession : IDisposable
             default:
                 throw new InvalidOperationException($"Неизвестная команда: {cmd}");
         }
+    }
+
+    /// <summary>Заводские значения: лимиты режима от прошивки и частота без ограничения.</summary>
+    private void ResetCpu(string profile)
+    {
+        if (!ProfileNames.All.Contains(profile))
+            throw new InvalidOperationException($"Неизвестный профиль: {profile}");
+        if (_tests.IsRunning)
+            throw new InvalidOperationException("Идёт тест: сначала остановите его.");
+
+        var settings = _store.Current;
+        settings.GetProfile(profile).CopyCpuFrom(new ProfileConfig { CpuMaxMhz = 0 });
+        _store.Replace(settings);
+        _profiles.ReapplyCpu();
+        Log.Ok($"Настройки CPU режима {profile}: заводские.");
     }
 
     private static T Read<T>(JsonElement? data) where T : class
@@ -326,6 +382,7 @@ internal sealed class AcerSession : IDisposable
                 stopped.WaitOne(3000);   // дождаться идущего восстановления до освобождения WMI
         }
         _ipc?.Dispose();
+        _tests.Dispose();
         _keys?.Dispose();
         _profiles.Dispose();
         _gaming.Dispose();

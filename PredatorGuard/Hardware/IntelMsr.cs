@@ -13,6 +13,7 @@ public sealed class IntelMsr : IDisposable
 {
     public const uint MSR_PLATFORM_INFO = 0xCE;
     public const uint IA32_PERF_STATUS = 0x198;
+    public const uint IA32_THERM_STATUS = 0x19C;
     public const uint IA32_TEMPERATURE_TARGET = 0x1A2;
     public const uint IA32_PACKAGE_THERM_STATUS = 0x1B1;
     public const uint MSR_TURBO_RATIO_LIMIT = 0x1AD;
@@ -20,6 +21,8 @@ public sealed class IntelMsr : IDisposable
     public const uint MSR_PKG_POWER_LIMIT = 0x610;
     public const uint MSR_PKG_ENERGY_STATUS = 0x611;
     public const uint MSR_PKG_POWER_INFO = 0x614;
+    public const uint MSR_PP0_POWER_LIMIT = 0x638;
+    public const uint MSR_VR_CURRENT_CONFIG = 0x601;
 
     private const string ResourceName = "PredatorGuard.IntelMSR.bin";
     private const string ExternalModuleFile = "IntelMSR.bin";

@@ -67,14 +67,28 @@ public sealed class AcerGaming : IDisposable
         return (ThermalProfile)raw;
     }
 
-    public void SetProfile(ThermalProfile profile, bool allowTurbo = false)
+    /// <summary>Установить режим и перечитать его: прошивка может ответить «успешно», но оставить прежний.</summary>
+    /// <returns>Режим, который действует на самом деле.</returns>
+    public ThermalProfile SetProfile(ThermalProfile profile, bool allowTurbo = false)
     {
         if (profile == ThermalProfile.Turbo && !allowTurbo)
             throw new AcerWmiException("Профиль Turbo заблокирован (в PredatorSense он включает разгон). Разрешить: --allow-turbo.");
 
         ulong input = MiscPlatformProfile | ((ulong)(byte)profile << 8);
-        ulong r = _wmi.Call(MethodSetMisc, input, inputWidth: 8);
-        CheckStatus(r, "SetMiscSetting(profile)");
+        ThermalProfile actual = profile;
+        for (int attempt = 1; attempt <= 3; attempt++)
+        {
+            ulong r = _wmi.Call(MethodSetMisc, input, inputWidth: 8);
+            CheckStatus(r, "SetMiscSetting(profile)");
+
+            Thread.Sleep(100);
+            actual = GetProfile();
+            if (actual == profile)
+                return actual;
+        }
+
+        Log.Warn($"Прошивка не приняла режим {profile}: действует {actual} (от батареи часть режимов недоступна).");
+        return actual;
     }
 
     private static readonly ThermalProfile[] CycleOrder =

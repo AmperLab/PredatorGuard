@@ -1,11 +1,11 @@
 using System.Text;
 using PredatorGuard;
 using PredatorGuard.Acer;
-using PredatorGuard.Tools;
 using PredatorGuard.Hardware;
 using PredatorGuard.Power;
+using PredatorGuard.Tools;
 
-const string AppVersion = "2.6.0";
+const string AppVersion = "2.7.0";
 
 try { Console.OutputEncoding = Encoding.UTF8; } catch { /* нет консоли */ }
 
@@ -91,12 +91,15 @@ using (msr)
 {
     Log.Ok("PawnIO: модуль IntelMSR загружен");
     Log.Line();
-    var engine = new GuardEngine(msr);
+    var engine = new GuardEngine(msr) { NoLock = options.NoLock };
 
     return options.Command switch
     {
         Command.Status => engine.Status(),
         Command.Unlock => engine.Unlock(),
+        Command.Monitor => engine.Monitor(),
+        Command.Diag => PowerDiag.Run(msr, options.DiagSeconds, testModes: false),
+        Command.DiagModes => PowerDiag.Run(msr, options.DiagSeconds, testModes: true),
         _ when options.LockOnly => engine.LockOnly(),
         _ => engine.Apply(options.Profile, !options.NoPlan, options.Force, options.BatteryPlanProfile),
     };
@@ -110,6 +113,9 @@ static void PrintHelp()
     Команды:
       (без команды)        Применить профиль и заблокировать MSR 0x610
       --status,  -s        Показать состояние MSR, частот, температуры и схемы питания
+      --diag [сек]         Найти, что ограничивает мощность: режим, Вт, лимиты, температуры, обороты
+                           (по умолчанию 90 с, только чтение; запускать вместе с Cinebench)
+      --diag-modes         То же за 90 с, но сам переключает режимы Quiet → Balanced → Performance и возвращает исходный
       --lock-only, -l      Заблокировать 0x610 на текущих значениях (ничего не меняя)
       --unlock,  -u        Как снять блокировку (только перезагрузкой)
       --watch,   -w        Резидентный режим: применить и следить (после сна/гибернации
@@ -136,6 +142,8 @@ static void PrintHelp()
     Опции:
       --profile, -p <имя>  Профиль (по умолчанию performance)
       --no-plan            Не трогать схему питания (только PL1/PL2 + LOCK)
+      --no-lock            Не взводить LOCK: лимиты можно менять на ходу (нужно для автоподстройки),
+                           но их может изменить и другая программа — демон проверяет их раз в 5 минут
       --no-enforce-plan    В --watch не возвращать схему PredatorGuard, если её сменили
       --interval <сек>     Период проверки в --watch (по умолчанию 5)
       --force              Разрешить запуск на CPU, отличном от Raptor Lake HX
@@ -157,7 +165,7 @@ static void PrintHelp()
     foreach (var (name, p) in PowerProfile.All)
     {
         Log.Line($"  {name,-12} PL1={p.PL1Watts,3:F0}W  PL2={p.PL2Watts,3:F0}W  " +
-                 $"Max={p.MaxRatio}x ({p.MaxRatio / 10.0:F1} ГГц)  EPP={p.EPP,3}  " +
+                 $"потолок {p.MaxRatio}x ({p.MaxRatio / 10.0:F1} ГГц)  EPP≥{p.EPP,3}  " +
                  $"Turbo={(p.TurboMaxRatio > 0 ? $"{p.TurboMaxRatio}x" : "сток")}");
     }
 
@@ -177,7 +185,7 @@ static void PrintHelp()
 
 namespace PredatorGuard
 {
-    public enum Command { Apply, Status, Unlock, Watch, Install, Uninstall, RestorePlan, AcerProbe, AcerProfile, Fan, AcerEvents, AcerGet, AcerOc, Rev, KbBench, SetupDriver, WmiSniff, KeySniff, KbStatic, KbEffect, KbBrightness, Help }
+    public enum Command { Apply, Status, Unlock, Watch, Install, Uninstall, RestorePlan, AcerProbe, AcerProfile, Fan, AcerEvents, AcerGet, AcerOc, Rev, KbBench, SetupDriver, WmiSniff, KeySniff, KbStatic, KbEffect, KbBrightness, Help, Monitor, Diag, DiagModes }
 
     public sealed class Options
     {
@@ -185,6 +193,7 @@ namespace PredatorGuard
         public PowerProfile Profile { get; private set; } = PowerProfile.Performance;
         public bool LockOnly { get; private set; }
         public bool NoPlan { get; private set; }
+        public bool NoLock { get; private set; }
         public bool NoEnforcePlan { get; private set; }
         public bool Force { get; private set; }
         public int IntervalSeconds { get; private set; } = 5;
@@ -204,6 +213,8 @@ namespace PredatorGuard
 
         public List<string> KbArgs { get; } = [];
 
+        public int DiagSeconds { get; private set; } = 90;
+
         public int GetMethodId { get; private set; }
         public ulong GetInput { get; private set; }
         public byte[]? GetBytes { get; private set; }
@@ -222,6 +233,7 @@ namespace PredatorGuard
             if (LockOnly) sb.Append(" --lock-only");
             else sb.Append(" --profile ").Append(Profile.Name.ToLowerInvariant());
             if (NoPlan) sb.Append(" --no-plan");
+            if (NoLock) sb.Append(" --no-lock");
             if (NoEnforcePlan) sb.Append(" --no-enforce-plan");
             if (Force) sb.Append(" --force");
             if (IntervalSeconds != 5) sb.Append(" --interval ").Append(IntervalSeconds);
@@ -360,6 +372,18 @@ namespace PredatorGuard
                     case "--help" or "-h" or "-?" or "/?": return (new Options { Command = Command.Help }, null);
                     case "--lock-only" or "-l": o.LockOnly = true; break;
                     case "--no-plan": o.NoPlan = true; break;
+                    case "--no-lock": o.NoLock = true; break;
+                    case "--monitor": error = SetCommand(Command.Monitor); break;
+                    case "--diag-modes": error = SetCommand(Command.DiagModes); break;
+                    case "--diag":
+                        error = SetCommand(Command.Diag);
+                        if (error is null && i + 1 < args.Length && !args[i + 1].StartsWith('-'))
+                        {
+                            if (!int.TryParse(args[++i], out int diag) || diag is < 10 or > 3600)
+                                return (o, "--diag: число секунд от 10 до 3600");
+                            o.DiagSeconds = diag;
+                        }
+                        break;
                     case "--no-enforce-plan": o.NoEnforcePlan = true; break;
                     case "--force": o.Force = true; break;
                     case "--interval":

@@ -39,6 +39,36 @@ internal static unsafe partial class Kernel32
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool GetSystemPowerStatus(out SystemPowerStatus status);
+
+    /// <summary>FILETIME читаются как 64-битные числа (единицы по 100 нс); kernel включает idle.</summary>
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetSystemTimes(out long idle, out long kernel, out long user);
+
+    /// <returns>Прежняя маска; 0 — ошибка.</returns>
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    public static partial nuint SetThreadAffinityMask(IntPtr thread, nuint mask);
+
+    [LibraryImport("kernel32.dll")]
+    public static partial IntPtr GetCurrentThread();
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetProcessInformation(IntPtr process, int informationClass, void* information, uint size);
+
+    /// <summary>
+    /// Экономичный режим процесса (EcoQoS): true — решает Windows, false — запрещён, процесс работает на полной частоте.
+    /// </summary>
+    public static bool SetPowerThrottling(bool systemManaged)
+    {
+        const int processPowerThrottling = 4;
+        // PROCESS_POWER_THROTTLING_STATE: Version = 1, ControlMask (1 = EXECUTION_SPEED), StateMask (0 = не замедлять)
+        uint* state = stackalloc uint[3];
+        state[0] = 1;
+        state[1] = systemManaged ? 0u : 1u;
+        state[2] = 0;
+        return SetProcessInformation(-1, processPowerThrottling, state, 3 * sizeof(uint));   // -1 — текущий процесс
+    }
 }
 
 /// <summary>SYSTEM_POWER_STATUS: ACLineStatus 0 = батарея, 1 = сеть, 255 = неизвестно.</summary>

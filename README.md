@@ -62,7 +62,25 @@ These are the author's observations on their own laptop, not an independent stud
 3. As administrator: `PredatorGuard.exe --setup-driver`, then `PredatorGuard.exe --install -p performance`.
 4. Run `PredatorGuard.UI.exe`; it registers its own autostart.
 
-Profiles (PL1/PL2): `performance` 115/157 W, `game` 55/157, `balanced` 35/55, `battery` 35/55.
+Profiles (PL1/PL2): `performance` 115/157 W, `cool` 75/90, `game` 55/157, `balanced` 35/55, `battery` 35/55.
+
+### Limits and modes
+
+`-p` and the Acer mode are different things. `-p` sets and locks a ceiling in MSR 0x610 until reboot; the firmware mode sets its own, usually lower, limit (MMIO). The CPU obeys the lower one, so use `-p performance` and switch Acer modes at runtime.
+
+According to other projects, PL1 per mode on the PHN16-72 is Quiet 55 W, Balanced 85, Performance 95, Turbo 115.
+
+On AC, EPP and the frequency cap follow the mode: Turbo 0% / 5.4 GHz, Performance 33% / 5.2, Balanced 50% / 4.5, Quiet 70% / 3.5, Eco 78% / 2.5. Override with `CpuEppPercent` and `CpuMaxMhz` in `%ProgramData%\PredatorGuard\settings.json`, then restart the task.
+
+The daemon watches for the firmware pinning the CPU at the mode's minimum (25/35/45/60 W); it shows a notification and logs it. It cannot lift that limit.
+
+**Auto-tune** (the CPU card on a profile page) finds the power and frequency the current cooling can sustain and shows the gap to factory values. It needs `--install -p performance --no-lock` and a reboot, because LOCK prevents runtime changes.
+
+**Core map** heats each P-core and E-core cluster in turn and shows where heat escapes worst. It has 12 points; the core-to-location mapping is inferred, as Intel does not publish it.
+
+**Self-test** in the app: 10 seconds idle and 45 seconds of load, then a verdict on power, temperature, fans, limits and the Intel DTT driver. Measurements go to `PredatorGuard.log` and `selftest.txt`.
+
+If power is lower than expected, run Cinebench together with `PredatorGuard.exe --diag`.
 
 ## Disclaimer
 

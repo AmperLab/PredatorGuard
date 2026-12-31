@@ -102,13 +102,52 @@ public sealed class FanConfig
     }
 }
 
+/// <summary>Что получилось при автоподстройке и насколько это отстаёт от заводских значений.</summary>
+public sealed class TuneResult
+{
+    public string When { get; set; } = "";
+    public int Watts { get; set; }
+    public int FactoryWatts { get; set; }
+    public int Temp { get; set; }
+    public int FanRpm { get; set; }
+    /// <summary>0 — без ограничения.</summary>
+    public int MaxMhz { get; set; }
+    /// <summary>Скорость под полной нагрузкой в процентах от этого же процессора на заводской мощности.</summary>
+    public double SpeedPercent { get; set; }
+}
+
 public sealed class ProfileConfig
 {
     public LightingConfig Lighting { get; set; } = new();
     public FanConfig Fans { get; set; } = new();
 
+    /// <summary>EPP Windows для этого режима от сети, % (0 — максимум производительности, 100 — экономия). null — по умолчанию.</summary>
+    public int? CpuEppPercent { get; set; }
+    /// <summary>Потолок частоты CPU для этого режима от сети, МГц (0 — без ограничения). null — по умолчанию.</summary>
+    public int? CpuMaxMhz { get; set; }
+    /// <summary>Длительная и кратковременная мощность CPU, Вт (только с --no-lock). null — заводские.</summary>
+    public int? CpuPl1Watts { get; set; }
+    public int? CpuPl2Watts { get; set; }
+    /// <summary>Результат последней автоподстройки; null — не проводилась или сброшена.</summary>
+    public TuneResult? Tune { get; set; }
+
+    /// <summary>Настройки CPU меняет только демон: окно настроек держит старую копию и при сохранении затёрло бы их.</summary>
+    public void CopyCpuFrom(ProfileConfig other)
+    {
+        CpuEppPercent = other.CpuEppPercent;
+        CpuMaxMhz = other.CpuMaxMhz;
+        CpuPl1Watts = other.CpuPl1Watts;
+        CpuPl2Watts = other.CpuPl2Watts;
+        Tune = other.Tune;
+    }
+
     public void Normalize()
     {
+        if (CpuEppPercent is { } epp) CpuEppPercent = Math.Clamp(epp, 0, 100);
+        if (CpuMaxMhz is { } mhz && mhz != 0) CpuMaxMhz = Math.Clamp(mhz, 800, 6000);
+        if (CpuPl1Watts is { } pl1) CpuPl1Watts = Math.Clamp(pl1, 15, 157);
+        if (CpuPl2Watts is { } pl2) CpuPl2Watts = Math.Clamp(pl2, CpuPl1Watts ?? 15, 157);
+
         Lighting ??= new LightingConfig();
         Fans ??= new FanConfig();
         Lighting.Normalize();
@@ -145,6 +184,8 @@ public sealed class WidgetSettings
 
 public sealed class AppSettings
 {
+    /// <summary>Версия формата: по ней демон один раз дополняет старый файл (см. SettingsStore.Migrate).</summary>
+    public int SettingsVersion { get; set; }
     /// <summary>Профиль Acer при питании от сети (null — не переключать).</summary>
     public string? AcProfile { get; set; }
     /// <summary>Профиль Acer при питании от батареи (null — не переключать).</summary>

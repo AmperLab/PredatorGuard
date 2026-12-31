@@ -33,6 +33,14 @@ public sealed record PowerProfile(
     public static readonly PowerProfile Game = new("Game",
         PL1Raw: 0x00DF81B8, PL2Raw: 0x004284E8, MaxRatio: 54, MinRatio: 4, EPP: 0, TurboMaxRatio: 54);
 
+    /// <summary>
+    /// PL1=75W (окно 8 с), PL2=90W, остальное как Performance. Для ноутбуков, где охлаждение не держит 95 Вт
+    /// и процессор под долгой нагрузкой упирается в 100 °C. Окно короткое нарочно: с обычными 56 с лимит вступает
+    /// в силу только через полторы минуты. Значения свои, не из оригинала.
+    /// </summary>
+    public static readonly PowerProfile Cool = new("Cool",
+        PL1Raw: 0x001B8258, PL2Raw: 0x004282D0, MaxRatio: 54, MinRatio: 4, EPP: 0, TurboMaxRatio: 54);
+
     /// <summary>PL1=35W, PL2=55W, EPP=128, 3.0 ГГц</summary>
     public static readonly PowerProfile Balanced = new("Balanced",
         PL1Raw: 0x00DF8118, PL2Raw: 0x004281B8, MaxRatio: 30, MinRatio: 4, EPP: 128);
@@ -45,6 +53,7 @@ public sealed record PowerProfile(
         new Dictionary<string, PowerProfile>(StringComparer.OrdinalIgnoreCase)
         {
             ["performance"] = Performance,
+            ["cool"] = Cool,
             ["game"] = Game,
             ["balanced"] = Balanced,
             ["battery"] = Battery,
