@@ -105,6 +105,14 @@ public static class TaskInstaller
         return 0;
     }
 
+    public static void StopTask() => RunSchtasks($"/End /TN \"{TaskName}\"", quiet: true);
+
+    public static void StartTask()
+    {
+        if (RunSchtasks($"/Run /TN \"{TaskName}\"") == 0)
+            Log.Ok("Демон снова запущен.");
+    }
+
     public static int Uninstall()
     {
         RunSchtasks($"/End /TN \"{TaskName}\"", quiet: true);

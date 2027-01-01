@@ -24,9 +24,24 @@ internal sealed class CatLockConfig
     private static readonly string FilePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PredatorGuard", "anticat.json");
 
+    private static CatLockConfig _cached = new();
+    private static DateTime _cachedStamp;
+
+    /// <summary>Вызывается раз в секунду, поэтому файл читается только после изменения.</summary>
     public static CatLockConfig Load()
     {
-        try { return JsonSerializer.Deserialize<CatLockConfig>(File.ReadAllText(FilePath)) ?? new(); }
+        try
+        {
+            var file = new FileInfo(FilePath);
+            if (!file.Exists)
+                return new();
+            if (file.LastWriteTimeUtc != _cachedStamp)
+            {
+                _cached = JsonSerializer.Deserialize<CatLockConfig>(File.ReadAllText(FilePath)) ?? new();
+                _cachedStamp = file.LastWriteTimeUtc;
+            }
+            return _cached;
+        }
         catch { return new(); }
     }
 

@@ -5,9 +5,8 @@ namespace PredatorGuard.Acer;
 /// acer-predator-turbo-and-rgb-keyboard-linux-module (facer_rgb.py / facer.c).
 ///  • статика: метод 6 (SetGamingRgbKb), вход — 4 байта {маска зон, R, G, B};
 ///  • эффекты: метод 20 (SetGamingKBBacklight), вход — 16 байт;
-///  • включение зон: метод 2 (SetGamingLED). Без него прошивка PHN16-72 цвет зон запоминает, но не показывает:
-///    эффекты светят, а статика и анимации — нет. Сбрасывается вместе с контроллером, поэтому повторяем после
-///    каждого перехода в статический режим. Формат и порядок (включение → статический режим → цвета) такие же,
+///  • включение зон: метод 2 (SetGamingLED). PHN16-72 может запомнить цвета зон, но не показать их: эффекты светят,
+///    а статика и анимации — нет. Одного включения зон для этого мало, см. <see cref="Relight"/>. Формат и порядок (включение → статический режим → цвета) такие же,
 ///    как у PredatorSense: разбор в github.com/aishend/predator-sense, docs/REVERSE_ENGINEERING.md.
 /// </summary>
 public sealed class AcerLighting(AcerGaming gaming)
@@ -15,6 +14,7 @@ public sealed class AcerLighting(AcerGaming gaming)
     private const int MethodSetLed = 2;
     private const int MethodGetSysInfo = 5;
     private const int MethodSetStatic = 6;
+    private const int MethodGetStatic = 7;
     private const int MethodSetBacklight = 20;
     private const int MethodGetBacklight = 21;
 
@@ -85,11 +85,21 @@ public sealed class AcerLighting(AcerGaming gaming)
     /// </summary>
     public void EnterZoneMode(byte brightness)
     {
-        if (!ArmZones())
-        {
-            Wake(brightness);   // другая прошивка: остаётся прежний способ — переключить на эффект и обратно
-            return;
-        }
+        ArmZones();
+        SetBrightness(brightness);
+        Thread.Sleep(60);
+    }
+
+    /// <summary>
+    /// Зажечь клавиатуру, погасшую после смены питания. Прошивка PHN16-72 при этом отвечает, что всё в порядке: режим,
+    /// яркость и цвета читаются верно. Запись цветов, включение зон и повтор той же яркости не помогают, помогает
+    /// яркость 0 и обратно (проверено командой --kb-test).
+    /// После этого цвета всех зон нужно записать заново.
+    /// </summary>
+    public void Relight(byte brightness)
+    {
+        EnterZoneMode(0);
+        Thread.Sleep(500);
         SetBrightness(brightness);
         Thread.Sleep(60);
     }
@@ -109,14 +119,14 @@ public sealed class AcerLighting(AcerGaming gaming)
             if (!_armed)
             {
                 _armed = true;
-                Log.Ok($"Подсветка: зоны включены ({spec?.Name}, ответ {BitConverter.ToString(answer)}).");
+                Log.Ok($"Подсветка: включение зон отправлено ({spec?.Name}, ответ {BitConverter.ToString(answer)}).");
             }
             return true;
         }
         catch (AcerWmiException ex) when (!_armed)   // раньше получалось — значит, сбой временный, его обработает вызывающий
         {
             _canArm = false;
-            Log.Warn($"Подсветка: прошивка не приняла включение зон ({ex.Message}) — использую переключение эффектов.");
+            Log.Warn($"Подсветка: прошивка не приняла включение зон ({ex.Message}).");
             return false;
         }
     }
@@ -163,6 +173,17 @@ public sealed class AcerLighting(AcerGaming gaming)
         Thread.Sleep(300);
         SetBrightness(brightness);               // обратно в статический режим с нужной яркостью
         Thread.Sleep(300);
+    }
+
+    /// <summary>Что прошивка сообщает о подсветке: режим и цвета зон. Для журнала и --kb-test.</summary>
+    public string Describe()
+    {
+        string Get(int method, ulong input)
+        {
+            try { return BitConverter.ToString(gaming.Wmi.CallBytes(method, input, 4)); }
+            catch (AcerWmiException ex) { return ex.Message; }
+        }
+        return $"режим {Get(MethodGetBacklight, 0)}; зоны {Get(MethodGetStatic, 1)} {Get(MethodGetStatic, 2)} {Get(MethodGetStatic, 4)} {Get(MethodGetStatic, 8)}";
     }
 
     public byte[] ReadState() => gaming.Wmi.CallBytes(MethodGetBacklight, 0, 4);

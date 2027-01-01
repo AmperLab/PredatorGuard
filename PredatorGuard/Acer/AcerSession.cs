@@ -18,15 +18,19 @@ internal sealed class AcerSession : IDisposable
     private readonly SettingsStore _store;
     private readonly ProfileManager _profiles;
     private readonly TestRunner _tests;
+    private readonly SensorReader _sensors;
     private IpcServer? _ipc;
     private ModeKeyListener? _keys;
     private long _lastKeyTick;
 
     // После смены питания прошивка (а иногда и PredatorSense) меняет подсветку уже ПОСЛЕ уведомления Windows,
     // поэтому восстанавливаем её ещё раз с задержкой. То же после переключения режима кнопкой или из приложения.
-    private static readonly int[] RestoreDelaysMs = [3000, 7000];
+    // Погасла ли клавиатура, узнать нельзя (прошивка отвечает, что светит), поэтому после смены питания попыток две:
+    // вторая на случай, если прошивка погасит её позже первой.
+    private const int RestoreDelayMs = 3000;
+    private const int SecondRestoreMs = 7000;
     private readonly Timer _restoreTimer;
-    private int _restoreStep;
+    private volatile bool _restoreAgain;
 
     public AutoResetEvent KeySignal { get; } = new(false);
 
@@ -35,7 +39,8 @@ internal sealed class AcerSession : IDisposable
         _options = options;
         _gaming = gaming;
         _store = store;
-        _profiles = new ProfileManager(gaming, store, options, msr);
+        _sensors = new SensorReader(gaming, msr);
+        _profiles = new ProfileManager(gaming, store, options, msr, _sensors);
         _tests = new TestRunner(msr, gaming, _profiles, store, options);
         _restoreTimer = new Timer(_ => RestoreLighting());
     }
@@ -131,7 +136,7 @@ internal sealed class AcerSession : IDisposable
                 {
                     var actual = _profiles.Apply(target, source == PowerSource.Battery ? "battery" : "ac");
                     Log.Ok($"Профиль Acer ({source}): {current} → {actual}");
-                    ScheduleRestore();
+                    ScheduleRestore(twice: true);
                     return;
                 }
             }
@@ -143,7 +148,7 @@ internal sealed class AcerSession : IDisposable
             Log.Error($"Профиль Acer ({source}): {ex.Message}");
         }
 
-        ScheduleRestore();
+        ScheduleRestore(twice: true);
     }
 
     public ThermalProfile? CurrentMode() => _profiles.Current();
@@ -166,26 +171,28 @@ internal sealed class AcerSession : IDisposable
     public void SyncPlan() => _profiles.SyncPlan();
 
     // Новое событие питания перезапускает отсчёт
-    private void ScheduleRestore()
+    private void ScheduleRestore(bool twice = false)
     {
-        Interlocked.Exchange(ref _restoreStep, 0);
-        _restoreTimer.Change(RestoreDelaysMs[0], Timeout.Infinite);
+        _restoreAgain = twice;
+        _restoreTimer.Change(RestoreDelayMs, Timeout.Infinite);
     }
 
     private void RestoreLighting()
     {
         try
         {
-            _profiles.RestoreLighting(zonesOnly: Volatile.Read(ref _restoreStep) > 0);
-
-            int step = Interlocked.Increment(ref _restoreStep);
-            if (step < RestoreDelaysMs.Length)
-                _restoreTimer.Change(RestoreDelaysMs[step], Timeout.Infinite);
+            _profiles.RestoreLighting();
         }
         catch (Exception ex)   // поток таймера: необработанное исключение уронило бы демон
         {
             Log.Warn($"Восстановление подсветки: {ex.Message}");
         }
+
+        if (!_restoreAgain)
+            return;
+        _restoreAgain = false;
+        try { _restoreTimer.Change(SecondRestoreMs, Timeout.Infinite); }
+        catch (ObjectDisposedException) { /* демон останавливается */ }
     }
 
     public void CycleProfile()
@@ -234,33 +241,13 @@ internal sealed class AcerSession : IDisposable
 
     // ── Команды от приложения ────────────────────────────────────────────────
 
-    private readonly object _sensorsLock = new();
-    private SensorsDto? _sensorsCache;
-    private long _sensorsTick;
-
-    /// <summary>
-    /// Датчики читаются через WMI (4 вызова), а WMI общий с анимацией подсветки. Чтобы виджет не отнимал время у анимации,
-    /// ответы кэшируются: на 0,7 с обычно и на 2,5 с, пока идёт анимация.
-    /// </summary>
-    private SensorsDto ReadSensorsCached()
+    private SensorsDto ReadSensors(SensorsRequestDto want) => new()
     {
-        lock (_sensorsLock)
-        {
-            long maxAge = _profiles.AnimationRunning ? 2500 : 700;
-            if (_sensorsCache is null || Environment.TickCount64 - _sensorsTick > maxAge)
-            {
-                _sensorsCache = new SensorsDto
-                {
-                    CpuTemp = _gaming.ReadSensor(AcerGaming.SensorCpuTemp),
-                    GpuTemp = _gaming.ReadSensor(AcerGaming.SensorGpuTemp),
-                    CpuFanRpm = _gaming.ReadSensor(AcerGaming.SensorCpuFan),
-                    GpuFanRpm = _gaming.ReadSensor(AcerGaming.SensorGpuFan),
-                };
-                _sensorsTick = Environment.TickCount64;
-            }
-            return _sensorsCache;
-        }
-    }
+        CpuTemp = _sensors.CpuTemp(),
+        GpuTemp = want.GpuTemp ? _sensors.GpuTemp() : null,
+        CpuFanRpm = want.Fans ? _sensors.CpuFanRpm() : null,
+        GpuFanRpm = want.Fans ? _sensors.GpuFanRpm() : null,
+    };
 
     private object? HandleCommand(string cmd, JsonElement? data)
     {
@@ -310,7 +297,7 @@ internal sealed class AcerSession : IDisposable
                 }
 
             case IpcCommands.GetSensors:
-                return ReadSensorsCached();
+                return ReadSensors(data is null ? new SensorsRequestDto() : Read<SensorsRequestDto>(data));
 
             case IpcCommands.KeyZone:
                 _profiles.PostKey(Read<KeyZoneDto>(data).Zone);
@@ -372,7 +359,7 @@ internal sealed class AcerSession : IDisposable
     {
         if (data is null)
             throw new InvalidOperationException("Нет данных в запросе.");
-        return JsonSerializer.Deserialize<T>(data.Value.GetRawText(), IpcJson.Options)
+        return data.Value.Deserialize<T>(IpcJson.Options)
                ?? throw new InvalidOperationException("Не удалось разобрать данные запроса.");
     }
 

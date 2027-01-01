@@ -125,15 +125,12 @@ public sealed class DaemonClient : IDisposable
             try { await writer.WriteLineAsync(line).ConfigureAwait(false); }
             finally { _writeLock.Release(); }
 
-            using var timeout = new CancellationTokenSource(timeoutMs);
-            using var registration = timeout.Token.Register(() => tcs.TrySetCanceled());
-
             IpcMessage response;
             try
             {
-                response = await tcs.Task.ConfigureAwait(false);
+                response = await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(timeoutMs)).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (TimeoutException)
             {
                 throw new IpcException("Демон не ответил вовремя.");
             }
@@ -180,7 +177,7 @@ public sealed class DaemonClient : IDisposable
         JsonElement? element = await RequestAsync(cmd, data).ConfigureAwait(false);
         if (element is null)
             throw new IpcException("Пустой ответ демона.");
-        return JsonSerializer.Deserialize<T>(element.Value.GetRawText(), IpcJson.Options)
+        return element.Value.Deserialize<T>(IpcJson.Options)
                ?? throw new IpcException("Не удалось разобрать ответ демона.");
     }
 

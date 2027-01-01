@@ -4,9 +4,9 @@ using FILETIME = System.Runtime.InteropServices.ComTypes.FILETIME;
 
 namespace PredatorGuard.UI.Services;
 
-public sealed record PowerInfo(bool OnAc, int? BatteryPercent);
+public readonly record struct PowerInfo(bool OnAc, int? BatteryPercent);
 
-public sealed record Sample(
+public readonly record struct Sample(
     double CpuLoad,
     double RamUsedGb,
     double RamTotalGb,
@@ -14,9 +14,14 @@ public sealed record Sample(
     int? GpuTemp,
     double? VramUsedGb,
     double? VramTotalGb,
+    bool GpuAsleep,
     PowerInfo Power);
 
-/// <summary>Загрузка CPU, память, батарея (без прав администратора) и GPU через NVML (если установлен драйвер NVIDIA).</summary>
+/// <summary>Показания NVIDIA.</summary>
+public readonly record struct GpuSample(int? Load, int? Temp, double? VramUsedGb, double? VramTotalGb, bool Asleep);
+
+/// <summary>Загрузка CPU, память, батарея (без прав администратора) и GPU через NVML (если установлен драйвер NVIDIA).
+/// Вызывать не из потока интерфейса: NVML может думать десятки миллисекунд.</summary>
 public sealed class SystemSampler
 {
     [StructLayout(LayoutKind.Sequential)]
@@ -102,12 +107,8 @@ public sealed class SystemSampler
             used = (mem.ullTotalPhys - mem.ullAvailPhys) / 1073741824.0;
         }
 
-        int? gpuLoad = null, gpuTemp = null;
-        double? vramUsed = null, vramTotal = null;
-        if (readGpu)
-            ReadGpu(out gpuLoad, out gpuTemp, out vramUsed, out vramTotal);
-
-        return new Sample(cpu, used, total, gpuLoad, gpuTemp, vramUsed, vramTotal, GetPower());
+        GpuSample gpu = readGpu ? ReadGpu() : default;
+        return new Sample(cpu, used, total, gpu.Load, gpu.Temp, gpu.VramUsedGb, gpu.VramTotalGb, gpu.Asleep, GetPower());
     }
 
     private double ReadCpuLoad()
@@ -129,10 +130,44 @@ public sealed class SystemSampler
         return load;
     }
 
-    private void ReadGpu(out int? load, out int? temp, out double? vramUsed, out double? vramTotal)
-    {
-        load = null; temp = null; vramUsed = null; vramTotal = null;
+    // Каждый запрос NVML будит видеокарту и не даёт ей уснуть снова. Поэтому: спящую не трогаем, а если она 10 секунд
+    // простаивает — замолкаем на 20 секунд и даём уснуть. Не уснула — её держит кто-то другой (монитор, программа),
+    // и ближайшие 3 минуты спрашиваем как обычно.
+    private const int IdleReadsBeforePause = 10;
+    private const int PauseMs = 20_000;
+    private const int NoPauseMs = 180_000;
+    private GpuSample _lastGpu;
+    private int _idleReads;
+    private long _pauseUntil, _noPauseUntil;
 
+    private GpuSample ReadGpu()
+    {
+        long now = Environment.TickCount64;
+        if (!GpuPower.IsAwake())
+        {
+            _idleReads = 0;
+            _pauseUntil = _noPauseUntil = 0;
+            return _lastGpu = new GpuSample(null, null, null, null, Asleep: true);
+        }
+
+        if (now < _pauseUntil)
+            return _lastGpu;
+        if (_pauseUntil != 0)
+        {
+            _pauseUntil = 0;
+            _idleReads = 0;
+            _noPauseUntil = now + NoPauseMs;
+        }
+
+        _lastGpu = QueryNvml();
+        _idleReads = _lastGpu.Load == 0 ? _idleReads + 1 : 0;
+        if (_idleReads >= IdleReadsBeforePause && now >= _noPauseUntil)
+            _pauseUntil = now + PauseMs;
+        return _lastGpu;
+    }
+
+    private GpuSample QueryNvml()
+    {
         if (!_nvmlTried)
         {
             _nvmlTried = true;
@@ -146,23 +181,19 @@ public sealed class SystemSampler
             }
         }
         if (!_nvmlOk)
-            return;
+            return default;
 
-        try
+        int? load = null, temp = null;
+        double? vramUsed = null, vramTotal = null;
+        if (NvmlDeviceGetUtilizationRates(_nvmlDevice, out var util) == 0)
+            load = (int)util.Gpu;
+        if (NvmlDeviceGetTemperature(_nvmlDevice, 0, out uint t) == 0)
+            temp = (int)t;
+        if (NvmlDeviceGetMemoryInfo(_nvmlDevice, out var mem) == 0)
         {
-            if (NvmlDeviceGetUtilizationRates(_nvmlDevice, out var util) == 0)
-                load = (int)util.Gpu;
-            if (NvmlDeviceGetTemperature(_nvmlDevice, 0, out uint t) == 0)
-                temp = (int)t;
-            if (NvmlDeviceGetMemoryInfo(_nvmlDevice, out var mem) == 0)
-            {
-                vramUsed = mem.Used / 1073741824.0;
-                vramTotal = mem.Total / 1073741824.0;
-            }
+            vramUsed = mem.Used / 1073741824.0;
+            vramTotal = mem.Total / 1073741824.0;
         }
-        catch
-        {
-            _nvmlOk = false;
-        }
+        return new GpuSample(load, temp, vramUsed, vramTotal, Asleep: false);
     }
 }

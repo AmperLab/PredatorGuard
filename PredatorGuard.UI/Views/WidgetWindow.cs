@@ -1,12 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using PredatorGuard.Shared;
 using PredatorGuard.UI.Services;
 
@@ -14,7 +16,8 @@ namespace PredatorGuard.UI;
 
 /// <summary>
 /// Виджет в стиле гаджетов Windows 7: белый текст с тенью и тонкие индикаторы на прозрачном фоне.
-/// Таймер работает только пока виджет показан.
+/// Таймер работает только пока виджет виден: при заблокированном экране он стоит, от батареи тикает вдвое реже.
+/// Показатели собираются в фоне, а строка перерисовывается, только если её значение изменилось.
 /// </summary>
 public sealed class WidgetWindow : Window
 {
@@ -35,11 +38,26 @@ public sealed class WidgetWindow : Window
         public TextBlock Value = new();
         public Border? Fill;
         public double Track;
+        private (int, int) _shown = (int.MinValue, int.MinValue);
+
+        /// <summary>true — значение новое, строку нужно обновить.</summary>
+        public bool Changed(int a, int b = 0)
+        {
+            if (_shown == (a, b))
+                return false;
+            _shown = (a, b);
+            return true;
+        }
     }
+
+    private static readonly FontFamily Font = new("Segoe UI");
+    private static readonly TimeSpan AcInterval = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan BatteryInterval = TimeSpan.FromSeconds(2);
 
     private readonly DaemonClient _client;
     private readonly SystemSampler _sampler = new();
-    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private readonly DispatcherTimer _timer = new() { Interval = AcInterval };
+    private readonly Func<Task<(Sample, SensorsDto?)>> _collect;
     private readonly StackPanel _stack = new();
     private readonly Dictionary<string, Row> _rows = new();
     private readonly DropShadowEffect _shadow = new() { Color = Colors.Black, BlurRadius = 4, ShadowDepth = 1, Opacity = 0.9 };
@@ -81,8 +99,23 @@ public sealed class WidgetWindow : Window
             try { DragMove(); } catch { /* кнопку уже отпустили */ }
             PositionChanged?.Invoke(Left, Top);
         };
+        _collect = CollectAsync;
         _timer.Tick += async (_, _) => await RefreshAsync();
+        SystemEvents.SessionSwitch += OnSessionSwitch;
+        Closed += (_, _) =>
+        {
+            SystemEvents.SessionSwitch -= OnSessionSwitch;   // статическое событие держало бы окно в памяти
+            _timer.Stop();
+        };
     }
+
+    private void OnSessionSwitch(object sender, SessionSwitchEventArgs e) => Dispatcher.InvokeAsync(() =>
+    {
+        if (e.Reason == SessionSwitchReason.SessionLock)
+            _timer.Stop();
+        else if (e.Reason == SessionSwitchReason.SessionUnlock && IsVisible)
+            _timer.Start();
+    });
 
     public void SetMode(string profile)
     {
@@ -138,7 +171,7 @@ public sealed class WidgetWindow : Window
     private TextBlock MakeText(string text, double size, FontWeight weight) => new()
     {
         Text = text,
-        FontFamily = new FontFamily("Segoe UI"),
+        FontFamily = Font,
         FontSize = size,
         FontWeight = weight,
         Foreground = Brushes.White,
@@ -210,7 +243,7 @@ public sealed class WidgetWindow : Window
 
     // ── Обновление ───────────────────────────────────────────────────────────
 
-    private async System.Threading.Tasks.Task RefreshAsync()
+    private async Task RefreshAsync()
     {
         if (_busy)
             return;
@@ -218,17 +251,11 @@ public sealed class WidgetWindow : Window
         _busy = true;
         try
         {
-            var power = SystemSampler.GetPower();
-            bool readGpu = (_cfg.ShowGpu || _cfg.ShowVram) && (power.OnAc || _cfg.GpuStatsOnBattery);
-            var sample = _sampler.Read(readGpu);
-
-            SensorsDto? sensors = null;
-            if (_client.IsConnected && (_cfg.ShowCpu || _cfg.ShowGpu || _cfg.ShowFans))
-            {
-                try { sensors = await _client.GetAsync<SensorsDto>(IpcCommands.GetSensors); }
-                catch { /* демон недоступен — покажем то, что есть */ }
-            }
-
+            // не в потоке интерфейса: он же принимает нажатия клавиш для подсветки
+            var (sample, sensors) = await Task.Run(_collect);
+            var interval = sample.Power.OnAc ? AcInterval : BatteryInterval;
+            if (_timer.Interval != interval)
+                _timer.Interval = interval;
             Update(sample, sensors);
         }
         catch
@@ -241,69 +268,90 @@ public sealed class WidgetWindow : Window
         }
     }
 
+    private async Task<(Sample, SensorsDto?)> CollectAsync()
+    {
+        var cfg = _cfg;
+        bool readGpu = (cfg.ShowGpu || cfg.ShowVram) && (cfg.GpuStatsOnBattery || SystemSampler.GetPower().OnAc);
+        var sample = _sampler.Read(readGpu);
+
+        SensorsDto? sensors = null;
+        if (_client.IsConnected && (cfg.ShowCpu || cfg.ShowGpu || cfg.ShowFans))
+        {
+            var request = new SensorsRequestDto
+            {
+                GpuTemp = cfg.ShowGpu && sample.GpuTemp is null && !sample.GpuAsleep,
+                Fans = cfg.ShowFans,
+            };
+            try { sensors = await _client.GetAsync<SensorsDto>(IpcCommands.GetSensors, request); }
+            catch { /* демон недоступен — покажем то, что есть */ }
+        }
+        return (sample, sensors);
+    }
+
     private static void SetBar(Row row, double fraction)
     {
         if (row.Fill is not null)
             row.Fill.Width = row.Track * Math.Clamp(fraction, 0, 1);
     }
 
-    private static string Temp(int? value) => value is null ? "—" : $"{value}°C";
+    private static string Temp(int value) => value < 0 ? "—" : $"{value}°C";
 
-    private void Update(Sample s, SensorsDto? sensors)
+    private static string Number(int value) => value < 0 ? "—" : value.ToString();
+
+    private static int Tenths(double value) => (int)Math.Round(value * 10);
+
+    private void Update(in Sample s, SensorsDto? sensors)
     {
+        // −1 — нет данных, −2 — видеокарта спит
         if (_rows.TryGetValue("cpu", out var cpu))
         {
-            cpu.Value.Text = $"{s.CpuLoad:0} %   {Temp(sensors?.CpuTemp)}";
-            SetBar(cpu, s.CpuLoad / 100.0);
+            int load = (int)Math.Round(s.CpuLoad), temp = sensors?.CpuTemp ?? -1;
+            if (cpu.Changed(load, temp))
+            {
+                cpu.Value.Text = $"{load} %   {Temp(temp)}";
+                SetBar(cpu, load / 100.0);
+            }
         }
 
         if (_rows.TryGetValue("gpu", out var gpu))
         {
-            int? temp = sensors?.GpuTemp ?? s.GpuTemp;
-            string load = s.GpuLoad is null ? "— %" : $"{s.GpuLoad} %";
-            gpu.Value.Text = $"{load}   {Temp(temp)}";
-            SetBar(gpu, (s.GpuLoad ?? 0) / 100.0);
+            int load = s.GpuAsleep ? -2 : s.GpuLoad ?? -1, temp = s.GpuTemp ?? sensors?.GpuTemp ?? -1;
+            if (gpu.Changed(load, temp))
+            {
+                gpu.Value.Text = load == -2 ? "спит" : $"{Number(load)} %   {Temp(temp)}";
+                SetBar(gpu, load / 100.0);
+            }
         }
 
         if (_rows.TryGetValue("ram", out var ram))
-        {
-            ram.Value.Text = $"{s.RamUsedGb:0.0} / {s.RamTotalGb:0.0} ГБ";
-            SetBar(ram, s.RamTotalGb > 0 ? s.RamUsedGb / s.RamTotalGb : 0);
-        }
+            ShowMemory(ram, s.RamUsedGb, s.RamTotalGb);
 
         if (_rows.TryGetValue("vram", out var vram))
-        {
-            if (s.VramUsedGb is { } used && s.VramTotalGb is { } total && total > 0)
-            {
-                vram.Value.Text = $"{used:0.0} / {total:0.0} ГБ";
-                SetBar(vram, used / total);
-            }
-            else
-            {
-                vram.Value.Text = "—";
-                SetBar(vram, 0);
-            }
-        }
+            ShowMemory(vram, s.VramUsedGb ?? 0, s.VramTotalGb ?? 0);
 
         if (_rows.TryGetValue("fans", out var fans))
         {
-            string cpuRpm = sensors?.CpuFanRpm is { } c ? c.ToString() : "—";
-            string gpuRpm = sensors?.GpuFanRpm is { } g ? g.ToString() : "—";
-            fans.Value.Text = $"{cpuRpm} / {gpuRpm} RPM";
+            int cpuRpm = sensors?.CpuFanRpm ?? -1, gpuRpm = sensors?.GpuFanRpm ?? -1;
+            if (fans.Changed(cpuRpm, gpuRpm))
+                fans.Value.Text = $"{Number(cpuRpm)} / {Number(gpuRpm)} RPM";
         }
 
         if (_rows.TryGetValue("bat", out var bat))
         {
-            if (s.Power.BatteryPercent is { } percent)
+            int percent = s.Power.BatteryPercent ?? -1;
+            if (bat.Changed(percent, s.Power.OnAc ? 1 : 0))
             {
-                bat.Value.Text = $"{percent} %{(s.Power.OnAc ? "  ⚡" : "")}";
+                bat.Value.Text = percent < 0 ? "—" : $"{percent} %{(s.Power.OnAc ? "  ⚡" : "")}";
                 SetBar(bat, percent / 100.0);
             }
-            else
-            {
-                bat.Value.Text = "—";
-                SetBar(bat, 0);
-            }
         }
+    }
+
+    private static void ShowMemory(Row row, double used, double total)
+    {
+        if (!row.Changed(Tenths(used), Tenths(total)))
+            return;
+        row.Value.Text = total > 0 ? $"{used:0.0} / {total:0.0} ГБ" : "—";
+        SetBar(row, total > 0 ? used / total : 0);
     }
 }

@@ -3,44 +3,65 @@ using PredatorGuard.Shared;
 namespace PredatorGuard.Acer;
 
 /// <summary>
-/// Кривая вентиляторов: пока включён режим «Кривая», раз в 2 секунды читает температуры и выставляет скорость.
+/// Кривая вентиляторов: пока включён режим «Кривая», дважды в секунду смотрит температуру CPU и выставляет скорость.
 /// Вне этого режима ничего не опрашивает.
+///
+/// Температура CPU скачет на 10–20 °C за доли секунды, вентилятору за ней гоняться незачем, поэтому:
+///  • показания сглаживаются: вверх быстро (2 с), вниз медленно (6 с);
+///  • вниз скорость идёт только после остывания на 3 °C — вентиляторы не «дышат» на границе;
+///  • разгон до 30 % в секунду, замедление 2 % в секунду;
+///  • в прошивку пишутся только заметные изменения (от 3 %).
 ///
 /// Защита:
 ///  • скорость не ниже 25 %;
-///  • при ≥ 92 °C два чтения подряд (или сразу при ≥ 97 °C) — вентиляторы на 100 %, к кривой возврат при ≤ 85 °C;
-///  • при 3 подряд неудачных чтениях датчиков — Auto и остановка;
-///  • скорость меняется плавно: вверх не более 6 % за шаг, вниз не более 3 %;
+///  • ≥ 92 °C три секунды подряд или ≥ 97 °C секунду — вентиляторы на 100 %, к кривой возврат при ≤ 85 °C;
+///  • датчики или запись не работают — Auto, затем попытки вернуться к кривой;
+///  • раз в 30 секунд скорость и режим записываются заново: прошивка могла сама вернуть Auto;
 ///  • при остановке/выходе — Auto.
 /// </summary>
 internal sealed class FanCurveController : IDisposable
 {
-    private const int IntervalMs = 2000;
+    private const int IntervalMs = 500;
+    private const int RewriteMs = 30_000;
+    private const int FailureLimit = 6;        // 3 секунды подряд
+    private const int RetryMs = 5000;
+
     private const int EmergencyOnC = 92;
     private const int EmergencyOffC = 85;
     private const int EmergencyNowC = 97;
-    private const int MaxStepUp = 6;
-    private const int MaxStepDown = 3;
+    private const double EmergencySeconds = 3;
+    private const double EmergencyNowSeconds = 1;
 
     private readonly AcerGaming _gaming;
+    private readonly SensorReader _sensors;
     private readonly object _sync = new();
+    private readonly AutoResetEvent _wake = new(false);
+    private volatile bool _rewrite;
+    private Channel? _cpu, _gpu;
     private Thread? _thread;
     private CancellationTokenSource? _cts;
 
-    public FanCurveController(AcerGaming gaming) => _gaming = gaming;
-
-    public bool IsRunning
+    public FanCurveController(AcerGaming gaming, SensorReader sensors)
     {
-        get { lock (_sync) return _thread is { IsAlive: true }; }
+        _gaming = gaming;
+        _sensors = sensors;
     }
 
     public void Start(FanConfig config)
     {
         lock (_sync)
         {
+            // Настройки применяются заново и без изменений (смена питания, сохранение подсветки): не сбиваем сглаживание
+            if (_thread is { IsAlive: true } && _cpu!.HasCurve(config.CpuCurve) && _gpu!.HasCurve(config.GpuCurve))
+            {
+                _rewrite = true;
+                _wake.Set();
+                return;
+            }
+
             StopInternal();
-            var cpu = config.CpuCurve.Select(p => new CurvePoint(p.Temp, p.Percent)).ToList();
-            var gpu = config.GpuCurve.Select(p => new CurvePoint(p.Temp, p.Percent)).ToList();
+            var cpu = _cpu = new Channel(FanId.Cpu, config.CpuCurve);
+            var gpu = _gpu = new Channel(FanId.Gpu, config.GpuCurve);
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
             _thread = new Thread(() => Loop(cpu, gpu, token)) { IsBackground = true, Name = "FanCurve" };
@@ -68,48 +89,50 @@ internal sealed class FanCurveController : IDisposable
             return;
 
         _cts.Cancel();
-        _thread?.Join(4000);
-        _cts.Dispose();
+        if (_thread?.Join(4000) != false)
+            _cts.Dispose();   // иначе поток застрял в вызове прошивки и ещё обратится к токену
         _cts = null;
         _thread = null;
     }
 
-    private void Loop(List<CurvePoint> cpuCurve, List<CurvePoint> gpuCurve, CancellationToken token)
+    private void Loop(Channel cpu, Channel gpu, CancellationToken token)
     {
-        int lastCpu = -1, lastGpu = -1, failures = 0, hotReads = 0;
-        bool manual = false, emergency = false;
-
         try
         {
-            while (!token.IsCancellationRequested)
+            Run(cpu, gpu, token);
+        }
+        catch (Exception ex)   // необработанное исключение уронило бы демон и оставило вентиляторы в ручном режиме
+        {
+            Log.Error($"Кривая вентиляторов: {ex}");
+            RestoreAuto();
+        }
+    }
+
+    private void Run(Channel cpu, Channel gpu, CancellationToken token)
+    {
+        WaitHandle[] signals = [token.WaitHandle, _wake];
+        long previous = Environment.TickCount64, writtenAt = 0;
+        double hotSeconds = 0, veryHotSeconds = 0;
+        int failures = 0;
+        bool emergency = false;
+        _rewrite = true;
+
+        while (!token.IsCancellationRequested)
+        {
+            long now = Environment.TickCount64;
+            double seconds = Math.Min(5, (now - previous) / 1000.0);
+            previous = now;
+
+            int? cpuTemp = _sensors.CpuTemp();
+            int? gpuTemp = _sensors.GpuTemp();
+            int hottest = Math.Max(cpuTemp ?? 0, gpuTemp ?? 0);
+            bool ok = hottest > 0;
+
+            if (ok)
             {
-                int? cpuTemp = _gaming.ReadSensor(AcerGaming.SensorCpuTemp);
-                int? gpuTemp = _gaming.ReadSensor(AcerGaming.SensorGpuTemp);
-
-                // 0 и заведомо невозможные значения — сбой чтения (или GPU спит), а не температура
-                if (cpuTemp is <= 0 or > 120) cpuTemp = null;
-                if (gpuTemp is <= 0 or > 120) gpuTemp = null;
-
-                if (cpuTemp is null && gpuTemp is null)
-                {
-                    if (++failures >= 3)
-                    {
-                        Log.Warn("Кривая вентиляторов: датчики не читаются — возвращаю Auto.");
-                        RestoreAuto();
-                        return;
-                    }
-                    if (token.WaitHandle.WaitOne(IntervalMs))
-                        return;
-                    continue;          // скорость не трогаем, пока нет показаний
-                }
-                else
-                {
-                    failures = 0;
-                }
-
-                int hottest = Math.Max(cpuTemp ?? 0, gpuTemp ?? 0);
-                hotReads = hottest >= EmergencyOnC ? hotReads + 1 : 0;
-                if (!emergency && (hotReads >= 2 || hottest >= EmergencyNowC))
+                hotSeconds = hottest >= EmergencyOnC ? hotSeconds + seconds : 0;
+                veryHotSeconds = hottest >= EmergencyNowC ? veryHotSeconds + seconds : 0;
+                if (!emergency && (hotSeconds >= EmergencySeconds || veryHotSeconds >= EmergencyNowSeconds))
                 {
                     emergency = true;
                     Log.Warn($"Кривая вентиляторов: {hottest} °C — вентиляторы на 100 %.");
@@ -120,61 +143,120 @@ internal sealed class FanCurveController : IDisposable
                     Log.Info($"Кривая вентиляторов: {hottest} °C — возвращаюсь к кривой.");
                 }
 
-                // в аварии не переключаемся в Auto: на переходе вентиляторы проседают и затем резко разгоняются
-                {
-                    int cpuTarget = emergency ? 100 : Smooth(lastCpu, Interpolate(cpuCurve, cpuTemp ?? hottest));
-                    int gpuTarget = emergency ? 100 : Smooth(lastGpu, Interpolate(gpuCurve, gpuTemp ?? hottest));
+                cpu.Update(cpuTemp ?? hottest, seconds, emergency);
+                gpu.Update(gpuTemp ?? hottest, seconds, emergency);
 
-                    if (!manual || cpuTarget != lastCpu || gpuTarget != lastGpu)
+                try
+                {
+                    bool all = _rewrite || now - writtenAt >= RewriteMs;
+                    _rewrite = false;
+                    if (all || cpu.NeedsWrite) cpu.Write(_gaming);
+                    if (all || gpu.NeedsWrite) gpu.Write(_gaming);
+                    if (all)
                     {
-                        _gaming.SetFanSpeedPercent(FanId.Cpu, cpuTarget);
-                        _gaming.SetFanSpeedPercent(FanId.Gpu, gpuTarget);
-                        if (!manual)
-                        {
-                            _gaming.SetFanMode(FanMode.Custom);
-                            manual = true;
-                        }
-                        lastCpu = cpuTarget;
-                        lastGpu = gpuTarget;
+                        _gaming.SetFanMode(FanMode.Custom);
+                        writtenAt = now;
                     }
                 }
-
-                if (token.WaitHandle.WaitOne(IntervalMs))
-                    return;
+                catch (AcerWmiException ex)
+                {
+                    if (failures == 0)
+                        Log.Warn($"Кривая вентиляторов: {ex.Message}");
+                    ok = false;
+                }
             }
-        }
-        catch (AcerWmiException ex)
-        {
-            Log.Warn($"Кривая вентиляторов: {ex.Message} — возвращаю Auto.");
-            RestoreAuto();
-        }
-    }
 
-    private static int Smooth(int last, int target)
-    {
-        target = Math.Clamp(target, AcerGaming.MinSafeFanPercent, 100);
-        if (last < 0)
-            return target;
-        return Math.Clamp(target, last - MaxStepDown, last + MaxStepUp);
-    }
-
-    internal static int Interpolate(List<CurvePoint> points, int temp)
-    {
-        if (points.Count == 0) return 100;
-        if (temp <= points[0].Temp) return points[0].Percent;
-        if (temp >= points[^1].Temp) return points[^1].Percent;
-
-        for (int i = 1; i < points.Count; i++)
-        {
-            var a = points[i - 1];
-            var b = points[i];
-            if (temp <= b.Temp)
+            if (ok)
             {
-                double t = (temp - a.Temp) / (double)Math.Max(1, b.Temp - a.Temp);
-                return (int)Math.Round(a.Percent + t * (b.Percent - a.Percent));
+                if (failures >= FailureLimit)
+                    Log.Ok("Кривая вентиляторов: снова работает.");
+                failures = 0;
             }
+            else
+            {
+                _rewrite = true;
+                if (++failures == FailureLimit)
+                {
+                    Log.Warn("Кривая вентиляторов: нет связи с датчиками или вентиляторами — включаю Auto и продолжаю попытки.");
+                    RestoreAuto();
+                }
+            }
+
+            if (WaitHandle.WaitAny(signals, failures >= FailureLimit ? RetryMs : IntervalMs) == 0)
+                return;
         }
-        return points[^1].Percent;
+    }
+
+    /// <summary>Один вентилятор: кривая, сглаженная температура и текущая скорость.</summary>
+    private sealed class Channel
+    {
+        private const double RiseSeconds = 2, FallSeconds = 6;
+        private const double HysteresisC = 3;
+        private const double UpPerSecond = 30, DownPerSecond = 2;
+        private const int MinChange = 3;
+
+        private readonly FanId _fan;
+        private readonly CurvePoint[] _curve;
+        private double _smooth = double.NaN;   // сглаженная температура
+        private double _held;                  // она же с запасом на остывание: по ней берётся точка кривой
+        private double _speed = double.NaN;
+        private int _written = -1;
+
+        public Channel(FanId fan, List<CurvePoint> curve)
+        {
+            _fan = fan;
+            _curve = curve.Select(p => new CurvePoint(p.Temp, p.Percent)).ToArray();
+        }
+
+        public bool HasCurve(List<CurvePoint> other)
+        {
+            if (other.Count != _curve.Length)
+                return false;
+            for (int i = 0; i < _curve.Length; i++)
+            {
+                if (_curve[i].Temp != other[i].Temp || _curve[i].Percent != other[i].Percent)
+                    return false;
+            }
+            return true;
+        }
+
+        public void Update(int temp, double seconds, bool emergency)
+        {
+            if (double.IsNaN(_smooth))
+                _smooth = _held = temp;
+            _smooth += (temp - _smooth) * (1 - Math.Exp(-seconds / (temp > _smooth ? RiseSeconds : FallSeconds)));
+            _held = Math.Clamp(_held, _smooth, _smooth + HysteresisC);
+
+            double goal = emergency ? 100 : Math.Clamp(Interpolate(_curve, _held), AcerGaming.MinSafeFanPercent, 100);
+            _speed = emergency || double.IsNaN(_speed)
+                ? goal
+                : Math.Clamp(goal, _speed - DownPerSecond * seconds, _speed + UpPerSecond * seconds);
+        }
+
+        private int Rounded => (int)Math.Round(_speed);
+
+        public bool NeedsWrite => Math.Abs(Rounded - _written) >= MinChange || Rounded == 100 && _written != 100;
+
+        public void Write(AcerGaming gaming)
+        {
+            int speed = Rounded;
+            gaming.SetFanSpeedPercent(_fan, speed);
+            _written = speed;
+        }
+
+        private static double Interpolate(CurvePoint[] points, double temp)
+        {
+            if (points.Length == 0) return 100;
+            if (temp <= points[0].Temp) return points[0].Percent;
+
+            for (int i = 1; i < points.Length; i++)
+            {
+                CurvePoint a = points[i - 1], b = points[i];
+                if (temp <= b.Temp)
+                    return a.Percent + (temp - a.Temp) / Math.Max(1, b.Temp - a.Temp) * (b.Percent - a.Percent);
+            }
+            return points[^1].Percent;
+        }
     }
 
     private void RestoreAuto()
@@ -195,5 +277,9 @@ internal sealed class FanCurveController : IDisposable
         Log.Error("Вентиляторы могли остаться в ручном режиме! Выполните: PredatorGuard.exe --fan auto");
     }
 
-    public void Dispose() => Stop(restoreAuto: true);
+    public void Dispose()
+    {
+        Stop(restoreAuto: true);
+        _wake.Dispose();
+    }
 }

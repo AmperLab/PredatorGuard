@@ -30,17 +30,15 @@ internal sealed class ProfileManager : IDisposable
 
     public bool NeedsKeys => _engine.NeedsKeys;
 
-    public bool AnimationRunning => _engine.IsRunning;
-
     public void PostKey(int zone) => _engine.PostKey(zone);
 
-    public ProfileManager(AcerGaming gaming, SettingsStore store, Options options, IntelMsr msr)
+    public ProfileManager(AcerGaming gaming, SettingsStore store, Options options, IntelMsr msr, SensorReader sensors)
     {
         _gaming = gaming;
         _lighting = new AcerLighting(gaming);
         _store = store;
         _options = options;
-        _fans = new FanCurveController(gaming);
+        _fans = new FanCurveController(gaming, sensors);
         _limits = new PackageLimits(msr);
         _engine = new AnimationEngine(_lighting, () => _store.Current.AnimationDebug);
         _engine.NeedsKeysChanged += needs => NeedsKeysChanged?.Invoke(needs);
@@ -78,11 +76,10 @@ internal sealed class ProfileManager : IDisposable
     }
 
     /// <summary>
-    /// Восстановить подсветку текущего профиля после смены режима: прошивка могла выключить зоны уже после нас.
+    /// Восстановить подсветку текущего профиля после смены режима: прошивка могла погасить зоны уже после нас.
     /// Идущая анимация не прерывается. Вентиляторы не трогаем.
     /// </summary>
-    /// <param name="zonesOnly">Не перезапускать аппаратный эффект: он хранится в прошивке, а перезапуск заметен.</param>
-    public void RestoreLighting(bool zonesOnly)
+    public void RestoreLighting()
     {
         lock (_sync)
         {
@@ -92,9 +89,9 @@ internal sealed class ProfileManager : IDisposable
 
             var cfg = _store.Current.GetProfile(current.Value.ToString()).Lighting;
             if (_engine.IsRunningWith(cfg))
-                _engine.RequestRefresh();
-            else if (!zonesOnly || cfg.Mode is "Static" or "Animation")
-                ApplyLighting(cfg, force: false);
+                _engine.RequestRelight();
+            else
+                ApplyLighting(cfg, force: false, relight: true);
         }
     }
 
@@ -277,7 +274,7 @@ internal sealed class ProfileManager : IDisposable
 
     // ── Подсветка ────────────────────────────────────────────────────────────
 
-    private void ApplyLighting(LightingConfig cfg, bool force)
+    private void ApplyLighting(LightingConfig cfg, bool force, bool relight = false)
     {
         if (!cfg.Enabled && !force)
         {
@@ -293,6 +290,8 @@ internal sealed class ProfileManager : IDisposable
             if (animation is not null)
             {
                 _engine.Start(animation, cfg);   // сам останавливает прежнюю и готовит клавиатуру
+                if (relight)
+                    _engine.RequestRelight();
                 return;
             }
             _engine.Stop();
@@ -306,7 +305,10 @@ internal sealed class ProfileManager : IDisposable
         {
             if (cfg.Mode == "Static")
             {
-                _lighting.EnterZoneMode(brightness);
+                if (relight)
+                    _lighting.Relight(brightness);
+                else
+                    _lighting.EnterZoneMode(brightness);
                 for (int zone = 0; zone < 4; zone++)
                 {
                     var (r, g, b) = ParseColor(cfg.Zones[zone]);
@@ -320,19 +322,12 @@ internal sealed class ProfileManager : IDisposable
                 var (r, g, b) = ParseColor(cfg.EffectColor);
                 _lighting.SetEffect(EffectNumber(cfg.Mode), (byte)cfg.Speed, brightness, (byte)cfg.Direction, r, g, b);
             }
-            Log.Info($"Состояние подсветки в прошивке: {StateText()}");
+            Log.Info($"Состояние подсветки в прошивке: {_lighting.Describe()}");
         }
         catch (AcerWmiException ex)
         {
             Log.Warn($"Подсветка: {ex.Message}");
         }
-    }
-
-    // только для журнала: сбой чтения не должен отменять применение подсветки
-    private string StateText()
-    {
-        try { return BitConverter.ToString(_lighting.ReadState()); }
-        catch (AcerWmiException ex) { return ex.Message; }
     }
 
     private static byte EffectNumber(string mode) => mode switch

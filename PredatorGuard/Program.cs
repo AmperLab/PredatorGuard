@@ -32,6 +32,8 @@ switch (options.Command)
         return TaskInstaller.Install(options.ToWatchArguments());
     case Command.Rev:
         return AcerCli.Rev();
+    case Command.KbTest:
+        return KeyboardTest.Run();
     case Command.KbBench:
         return AcerCli.KbBench();
     case Command.SetupDriver:
@@ -123,6 +125,7 @@ static void PrintHelp()
       --install            Скопировать в Program Files и создать задание автозапуска (SYSTEM)
       --uninstall          Удалить задание автозапуска
       --restore-plan       Вернуть «Сбалансированную» схему и удалить схему PredatorGuard
+      --kb-test            Подсветка погасла: найти команды, которые её зажигают (спрашивает после каждого шага)
       --kb-bench           Измерить скорость записи цвета в клавиатуру (предел для анимаций)
       --rev                «Врум-врум» вентиляторами прямо сейчас (проверка, вентиляторы вернутся в авто)
       --setup-driver       Проверить драйвер PawnIO; если нет — скачать официальный установщик, проверить подпись и поставить
@@ -185,7 +188,7 @@ static void PrintHelp()
 
 namespace PredatorGuard
 {
-    public enum Command { Apply, Status, Unlock, Watch, Install, Uninstall, RestorePlan, AcerProbe, AcerProfile, Fan, AcerEvents, AcerGet, AcerOc, Rev, KbBench, SetupDriver, WmiSniff, KeySniff, KbStatic, KbEffect, KbBrightness, Help, Monitor, Diag, DiagModes }
+    public enum Command { Apply, Status, Unlock, Watch, Install, Uninstall, RestorePlan, AcerProbe, AcerProfile, Fan, AcerEvents, AcerGet, AcerOc, Rev, KbBench, KbTest, SetupDriver, WmiSniff, KeySniff, KbStatic, KbEffect, KbBrightness, Help, Monitor, Diag, DiagModes }
 
     public sealed class Options
     {
@@ -278,6 +281,7 @@ namespace PredatorGuard
                     case "--acer-oc": error = SetCommand(Command.AcerOc); break;
                     case "--setup-driver": error = SetCommand(Command.SetupDriver); break;
                     case "--rev": error = SetCommand(Command.Rev); break;
+                    case "--kb-test": error = SetCommand(Command.KbTest); break;
                     case "--kb-bench": error = SetCommand(Command.KbBench); break;
                     case "--startup-rev": o.StartupRev = true; break;
                     case "--wmi-sniff": error = SetCommand(Command.WmiSniff); break;

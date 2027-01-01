@@ -15,9 +15,8 @@ namespace PredatorGuard.Animations;
 ///  • между ступенями анимации поток спит (<see cref="KeyboardAnimation.NextChangeMs"/>), нажатие будит его сразу;
 ///  • непрерывная анимация занимает запись не больше половины времени.
 ///
-/// Прошивка может выключить зоны сама (смена питания, сон), и запись цвета об этом не сообщает. Поэтому зоны включаются
-/// заново по <see cref="RequestRefresh"/> и не реже раза в минуту, если анимация что-то рисует. Сбой записи анимацию
-/// не останавливает: она повторит подготовку позже.
+/// Прошивка может погасить зоны сама (смена питания), и запись цвета об этом не сообщает: для этого есть
+/// <see cref="RequestRelight"/>. Сбой записи анимацию не останавливает: она повторит подготовку позже.
 /// </summary>
 internal sealed class AnimationEngine : IDisposable
 {
@@ -31,9 +30,9 @@ internal sealed class AnimationEngine : IDisposable
     private CancellationTokenSource? _cts;
     private LightingConfig? _config;
     private volatile bool _needsKeys;
-    private volatile bool _refresh;
+    private volatile Prepare _prepare;
 
-    private const long RearmIntervalMs = 60_000;
+    private enum Prepare { No, Enter, Relight }
 
     /// <summary>Изменилась потребность в событиях клавиш (запуск/остановка анимации).</summary>
     public event Action<bool>? NeedsKeysChanged;
@@ -46,11 +45,6 @@ internal sealed class AnimationEngine : IDisposable
 
     public bool NeedsKeys => _needsKeys;
 
-    public bool IsRunning
-    {
-        get { lock (_sync) return _thread is { IsAlive: true }; }
-    }
-
     /// <summary>Идёт ли анимация именно с этими настройками.</summary>
     public bool IsRunningWith(LightingConfig config)
     {
@@ -58,10 +52,10 @@ internal sealed class AnimationEngine : IDisposable
             return ReferenceEquals(_config, config) && _thread is { IsAlive: true };
     }
 
-    /// <summary>Заново подготовить клавиатуру и переписать все зоны, не прерывая анимацию.</summary>
-    public void RequestRefresh()
+    /// <summary>Зажечь погасшую клавиатуру, не прерывая анимацию (полсекунды она будет тёмной).</summary>
+    public void RequestRelight()
     {
-        _refresh = true;
+        _prepare = Prepare.Relight;
         _wake.Set();
     }
 
@@ -80,7 +74,7 @@ internal sealed class AnimationEngine : IDisposable
             while (_keys.TryDequeue(out _)) { }
 
             _config = config;
-            _refresh = true;
+            _prepare = Prepare.Enter;
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
             var context = new AnimationContext(parameters);
@@ -174,24 +168,25 @@ internal sealed class AnimationEngine : IDisposable
         TimeSpan previous = TimeSpan.Zero;
         int frameMs = 1000 / Math.Clamp(animation.TargetFps, 5, 60);
         double writeCost = 0;
-        long armedAt = 0;
         int failures = 0;
 
         while (!token.IsCancellationRequested)
         {
             try
             {
-                if (_refresh)
+                Prepare prepare = Interlocked.Exchange(ref _prepare, Prepare.No);   // запрос, пришедший в этот момент, не потеряется
+                if (prepare != Prepare.No)
                 {
-                    _refresh = false;
-                    _lighting.EnterZoneMode(100);     // яркость анимации регулируется программно
-                    armedAt = Environment.TickCount64;
-                    Array.Fill(dirty, true);
-                }
-                else if (Environment.TickCount64 - armedAt > RearmIntervalMs)
-                {
-                    _lighting.ArmZones();
-                    armedAt = Environment.TickCount64;
+                    if (prepare == Prepare.Relight)   // яркость анимации регулируется программно, поэтому здесь 100
+                    {
+                        _lighting.Relight(100);
+                        _keys.Clear();                // нажатия за это время уже устарели
+                        Log.Info("Подсветка: яркость переключена 0 → 100, цвета пишутся заново.");
+                    }
+                    else
+                    {
+                        _lighting.EnterZoneMode(100);
+                    }
                     Array.Fill(dirty, true);
                 }
 
@@ -253,7 +248,7 @@ internal sealed class AnimationEngine : IDisposable
                     failures = 0;
                 }
 
-                if (!_keys.IsEmpty || _refresh)
+                if (!_keys.IsEmpty || _prepare != Prepare.No)
                     continue;   // есть необработанные клавиши — без паузы
 
                 int wait;
@@ -280,7 +275,7 @@ internal sealed class AnimationEngine : IDisposable
             {
                 if (++failures == 1)
                     Log.Warn($"Анимация {animation.Name}: {ex.Message} Повторяю.");
-                _refresh = true;
+                _prepare = Prepare.Relight;
                 if (token.WaitHandle.WaitOne(TimeSpan.FromSeconds(Math.Min(30, failures))))
                     return;
             }

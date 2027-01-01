@@ -74,6 +74,13 @@ public sealed class StateDto
     public bool LimitsAdjustable { get; set; }
 }
 
+/// <summary>Какие датчики нужны: каждый лишний — это вызов прошивки. Температура CPU бесплатна и отдаётся всегда.</summary>
+public sealed class SensorsRequestDto
+{
+    public bool GpuTemp { get; set; } = true;
+    public bool Fans { get; set; } = true;
+}
+
 public sealed class SensorsDto
 {
     public int? CpuTemp { get; set; }
