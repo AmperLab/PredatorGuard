@@ -14,12 +14,17 @@ public sealed class RainbowFlowAnimation : KeyboardAnimation
         ["spread"] = "0.15",
     };
 
+    private double _cyclesPerSecond, _spread;
+
+    public override void OnStart(AnimationContext ctx)
+    {
+        _cyclesPerSecond = ctx.GetDouble("speed", 10) / 60.0;
+        _spread = ctx.GetDouble("spread", 0.15);
+    }
+
     public override void Render(AnimationContext ctx, FrameBuffer frame)
     {
-        double cyclesPerSecond = ctx.GetDouble("speed", 10) / 60.0;
-        double spread = ctx.GetDouble("spread", 0.15);
-
         for (int zone = 0; zone < frame.Count; zone++)
-            frame[zone] = Rgb.FromHsv(ctx.Seconds * cyclesPerSecond + zone * spread, 1, 1);
+            frame[zone] = Rgb.FromHsv(ctx.Seconds * _cyclesPerSecond + zone * _spread, 1, 1);
     }
 }

@@ -23,8 +23,8 @@ internal sealed class AcerSession : IDisposable
     private long _lastKeyTick;
 
     // После смены питания прошивка (а иногда и PredatorSense) меняет подсветку уже ПОСЛЕ уведомления Windows,
-    // поэтому восстанавливаем её ещё раз с задержкой.
-    private static readonly int[] RestoreDelaysMs = [3000];
+    // поэтому восстанавливаем её ещё раз с задержкой. То же после переключения режима кнопкой или из приложения.
+    private static readonly int[] RestoreDelaysMs = [3000, 7000];
     private readonly Timer _restoreTimer;
     private int _restoreStep;
 
@@ -176,7 +176,7 @@ internal sealed class AcerSession : IDisposable
     {
         try
         {
-            _profiles.ReapplyLighting();
+            _profiles.RestoreLighting(zonesOnly: Volatile.Read(ref _restoreStep) > 0);
 
             int step = Interlocked.Increment(ref _restoreStep);
             if (step < RestoreDelaysMs.Length)
@@ -209,6 +209,7 @@ internal sealed class AcerSession : IDisposable
 
             var actual = _profiles.Apply(next, "key");
             Log.Ok($"Кнопка режима: {current} → {actual}");
+            ScheduleRestore();
         }
         catch (AcerWmiException ex)
         {
@@ -304,6 +305,7 @@ internal sealed class AcerSession : IDisposable
                     if (!AcerCli.TryParseProfile(dto.Profile, out var profile))
                         throw new InvalidOperationException($"Неизвестный профиль: {dto.Profile}");
                     _profiles.Apply(profile, "ui");
+                    ScheduleRestore();
                     return null;
                 }
 

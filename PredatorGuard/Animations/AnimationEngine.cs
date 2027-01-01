@@ -11,7 +11,13 @@ namespace PredatorGuard.Animations;
 ///
 /// Запись цвета зоны — медленный вызов в железо (WMI → BIOS), поэтому:
 ///  • время записи измеряется и сообщается анимации (<see cref="AnimationContext.WriteCostMs"/>);
-///  • если во время записи кадра пришла новая клавиша, остаток устаревшего кадра ОТМЕНЯЕТСЯ и кадр считается заново.
+///  • если во время записи кадра пришла новая клавиша, остаток устаревшего кадра ОТМЕНЯЕТСЯ и кадр считается заново;
+///  • между ступенями анимации поток спит (<see cref="KeyboardAnimation.NextChangeMs"/>), нажатие будит его сразу;
+///  • непрерывная анимация занимает запись не больше половины времени.
+///
+/// Прошивка может выключить зоны сама (смена питания, сон), и запись цвета об этом не сообщает. Поэтому зоны включаются
+/// заново по <see cref="RequestRefresh"/> и не реже раза в минуту, если анимация что-то рисует. Сбой записи анимацию
+/// не останавливает: она повторит подготовку позже.
 /// </summary>
 internal sealed class AnimationEngine : IDisposable
 {
@@ -23,7 +29,11 @@ internal sealed class AnimationEngine : IDisposable
 
     private Thread? _thread;
     private CancellationTokenSource? _cts;
-    private bool _needsKeys;
+    private LightingConfig? _config;
+    private volatile bool _needsKeys;
+    private volatile bool _refresh;
+
+    private const long RearmIntervalMs = 60_000;
 
     /// <summary>Изменилась потребность в событиях клавиш (запуск/остановка анимации).</summary>
     public event Action<bool>? NeedsKeysChanged;
@@ -34,16 +44,28 @@ internal sealed class AnimationEngine : IDisposable
         _isDebug = isDebug;
     }
 
-    public bool NeedsKeys
-    {
-        get { lock (_sync) return _needsKeys; }
-    }
+    public bool NeedsKeys => _needsKeys;
 
     public bool IsRunning
     {
         get { lock (_sync) return _thread is { IsAlive: true }; }
     }
 
+    /// <summary>Идёт ли анимация именно с этими настройками.</summary>
+    public bool IsRunningWith(LightingConfig config)
+    {
+        lock (_sync)
+            return ReferenceEquals(_config, config) && _thread is { IsAlive: true };
+    }
+
+    /// <summary>Заново подготовить клавиатуру и переписать все зоны, не прерывая анимацию.</summary>
+    public void RequestRefresh()
+    {
+        _refresh = true;
+        _wake.Set();
+    }
+
+    /// <summary>Запустить анимацию вместо текущей.</summary>
     public void Start(KeyboardAnimation animation, LightingConfig config)
     {
         var parameters = new Dictionary<string, string>(animation.DefaultParameters, StringComparer.OrdinalIgnoreCase);
@@ -57,12 +79,19 @@ internal sealed class AnimationEngine : IDisposable
             StopInternal();
             while (_keys.TryDequeue(out _)) { }
 
+            _config = config;
+            _refresh = true;
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
             var context = new AnimationContext(parameters);
             double brightness = Math.Clamp(config.Brightness, 0, 100) / 100.0;
 
-            _thread = new Thread(() => Loop(animation, context, brightness, token)) { IsBackground = true, Name = "KbAnimation" };
+            _thread = new Thread(() => Loop(animation, context, brightness, token))
+            {
+                IsBackground = true,
+                Name = "KbAnimation",
+                Priority = ThreadPriority.AboveNormal,   // почти всё время спит, но под полной нагрузкой должен проснуться сразу
+            };
             _thread.Start();
 
             changed = _needsKeys != needsKeys;
@@ -96,22 +125,18 @@ internal sealed class AnimationEngine : IDisposable
             return;
 
         _cts.Cancel();
-        _thread?.Join(3000);
-        _cts.Dispose();
+        if (_thread?.Join(3000) != false)
+            _cts.Dispose();   // иначе поток застрял в вызове прошивки и ещё обратится к токену
         _cts = null;
         _thread = null;
+        _config = null;
     }
 
     /// <summary>Нажатие клавиши в зоне 0..3 (присылает агент пользователя).</summary>
     public void PostKey(int zone)
     {
-        lock (_sync)
-        {
-            if (!_needsKeys)
-                return;
-        }
-
-        if (zone is < 0 or >= FrameBuffer.Zones)
+        // без _sync: смена анимации держит его, пока ждёт поток, а нажатия приходят в потоке чтения канала
+        if (!_needsKeys || zone is < 0 or >= FrameBuffer.Zones)
             return;
 
         _keys.Enqueue((zone, Stopwatch.GetTimestamp()));
@@ -122,22 +147,54 @@ internal sealed class AnimationEngine : IDisposable
 
     private void Loop(KeyboardAnimation animation, AnimationContext context, double brightness, CancellationToken token)
     {
+        try
+        {
+            animation.OnStart(context);
+            Run(animation, context, brightness, token);
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"Анимация {animation.Name}: {ex}");
+        }
+        finally
+        {
+            try { animation.OnStop(context); }
+            catch (Exception ex) { Log.Warn($"Анимация {animation.Name} (OnStop): {ex.Message}"); }
+        }
+    }
+
+    private void Run(KeyboardAnimation animation, AnimationContext context, double brightness, CancellationToken token)
+    {
         var frame = new FrameBuffer();
-        var last = new Rgb[FrameBuffer.Zones];
+        var shown = new Rgb[FrameBuffer.Zones];
+        var dirty = new bool[FrameBuffer.Zones];      // зону нужно записать, даже если цвет не изменился
         var changed = new List<(int Zone, Rgb Color, int Weight)>(FrameBuffer.Zones);
-        bool first = true;
+        WaitHandle[] signals = [token.WaitHandle, _wake];
         var clock = Stopwatch.StartNew();
         TimeSpan previous = TimeSpan.Zero;
         int frameMs = 1000 / Math.Clamp(animation.TargetFps, 5, 60);
         double writeCost = 0;
+        long armedAt = 0;
+        int failures = 0;
 
-        try
+        while (!token.IsCancellationRequested)
         {
-            _lighting.PrepareForAnimation();
-            animation.OnStart(context);
-
-            while (!token.IsCancellationRequested)
+            try
             {
+                if (_refresh)
+                {
+                    _refresh = false;
+                    _lighting.EnterZoneMode(100);     // яркость анимации регулируется программно
+                    armedAt = Environment.TickCount64;
+                    Array.Fill(dirty, true);
+                }
+                else if (Environment.TickCount64 - armedAt > RearmIntervalMs)
+                {
+                    _lighting.ArmZones();
+                    armedAt = Environment.TickCount64;
+                    Array.Fill(dirty, true);
+                }
+
                 TimeSpan frameStart = clock.Elapsed;
                 context.Delta = (frameStart - previous).TotalSeconds;
                 context.Time = frameStart;
@@ -163,10 +220,10 @@ internal sealed class AnimationEngine : IDisposable
                 for (int z = 0; z < FrameBuffer.Zones; z++)
                 {
                     Rgb color = frame[z].Scale(brightness);
-                    if (first || color != last[z])
-                        changed.Add((z, color, first ? 0 : Math.Abs(Luma(color) - Luma(last[z]))));
+                    if (dirty[z] || color != shown[z])
+                        changed.Add((z, color, Math.Abs(Luma(color) - Luma(shown[z]))));
                 }
-                changed.Sort((a, b) => b.Weight.CompareTo(a.Weight));
+                changed.Sort(static (a, b) => b.Weight.CompareTo(a.Weight));
 
                 int written = 0;
                 long writeStart = Stopwatch.GetTimestamp();
@@ -174,7 +231,8 @@ internal sealed class AnimationEngine : IDisposable
                 {
                     long t0 = Stopwatch.GetTimestamp();
                     _lighting.WriteZone(item.Zone, item.Color.R, item.Color.G, item.Color.B);
-                    last[item.Zone] = item.Color;
+                    shown[item.Zone] = item.Color;
+                    dirty[item.Zone] = false;
                     written++;
 
                     double ms = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
@@ -184,44 +242,48 @@ internal sealed class AnimationEngine : IDisposable
                     if (!_keys.IsEmpty || token.IsCancellationRequested)
                         break;
                 }
-                first = first && written < changed.Count;   // первый полный кадр не дописан — повторим
+                double writeMs = (Stopwatch.GetTimestamp() - writeStart) * 1000.0 / Stopwatch.Frequency;
 
                 if (debug && written > 0)
+                    Log.Info($"[anim] кадр: записано зон {written}/{changed.Count} за {writeMs:0} мс (среднее на зону {writeCost:0.0} мс)");
+
+                if (failures > 0)
                 {
-                    double total = (Stopwatch.GetTimestamp() - writeStart) * 1000.0 / Stopwatch.Frequency;
-                    Log.Info($"[anim] кадр: записано зон {written}/{changed.Count} за {total:0} мс (среднее на зону {writeCost:0.0} мс)");
+                    Log.Ok($"Анимация {animation.Name}: запись в клавиатуру восстановилась.");
+                    failures = 0;
                 }
 
-                if (animation.IsIdle && _keys.IsEmpty && !first)
-                {
-                    // ничего не меняется — спим до нажатия клавиши или остановки
-                    int woke = WaitHandle.WaitAny([token.WaitHandle, _wake]);
-                    if (woke == 0)
-                        break;
-                    previous = clock.Elapsed;
-                    continue;
-                }
-
-                if (!_keys.IsEmpty)
+                if (!_keys.IsEmpty || _refresh)
                     continue;   // есть необработанные клавиши — без паузы
 
-                int spent = (int)(clock.Elapsed - frameStart).TotalMilliseconds;
-                if (token.WaitHandle.WaitOne(Math.Max(1, frameMs - spent)))
-                    break;
+                int wait;
+                if (animation.IsIdle && written == changed.Count)
+                {
+                    wait = Timeout.Infinite;   // ничего не меняется — спим до нажатия, обновления или остановки
+                }
+                else
+                {
+                    double next = animation.NextChangeMs(context);
+                    double spent = (clock.Elapsed - frameStart).TotalMilliseconds;
+                    double pause = (next > 0 ? next : frameMs) - spent;
+                    if (!animation.NeedsKeyEvents)
+                        pause = Math.Max(pause, writeMs);   // непрерывная анимация: запись — не больше половины времени
+                    wait = Math.Max(1, (int)Math.Ceiling(pause));
+                }
+
+                if (WaitHandle.WaitAny(signals, wait) == 0)
+                    return;
+                if (wait == Timeout.Infinite)
+                    previous = clock.Elapsed;
             }
-        }
-        catch (AcerWmiException ex)
-        {
-            Log.Warn($"Анимация {animation.Name}: {ex.Message}");
-        }
-        catch (Exception ex)
-        {
-            Log.Error($"Анимация {animation.Name}: {ex}");
-        }
-        finally
-        {
-            try { animation.OnStop(context); }
-            catch (Exception ex) { Log.Warn($"Анимация {animation.Name} (OnStop): {ex.Message}"); }
+            catch (AcerWmiException ex)
+            {
+                if (++failures == 1)
+                    Log.Warn($"Анимация {animation.Name}: {ex.Message} Повторяю.");
+                _refresh = true;
+                if (token.WaitHandle.WaitOne(TimeSpan.FromSeconds(Math.Min(30, failures))))
+                    return;
+            }
         }
     }
 

@@ -416,7 +416,7 @@ public static class AcerCli
         try
         {
             using var gaming = AcerGaming.Open();
-            new AcerLighting(gaming).SetBrightness(bright);
+            new AcerLighting(gaming).EnterZoneMode(bright);
             Log.Ok($"Яркость подсветки: {bright}");
             return 0;
         }
@@ -452,7 +452,7 @@ public static class AcerCli
         {
             using var gaming = AcerGaming.Open();
             var lighting = new AcerLighting(gaming);
-            lighting.PrepareForAnimation();
+            lighting.EnterZoneMode(100);
 
             Log.Line("Измеряю запись цвета зоны (40 записей по очереди в 4 зоны)…");
             var times = new List<double>();

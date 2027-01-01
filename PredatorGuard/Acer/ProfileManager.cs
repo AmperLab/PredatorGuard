@@ -77,14 +77,24 @@ internal sealed class ProfileManager : IDisposable
             ApplyProfileConfig(current.Value);
     }
 
-    /// <summary>Заново применить только подсветку текущего профиля (вентиляторы не трогаем).</summary>
-    public void ReapplyLighting()
+    /// <summary>
+    /// Восстановить подсветку текущего профиля после смены режима: прошивка могла выключить зоны уже после нас.
+    /// Идущая анимация не прерывается. Вентиляторы не трогаем.
+    /// </summary>
+    /// <param name="zonesOnly">Не перезапускать аппаратный эффект: он хранится в прошивке, а перезапуск заметен.</param>
+    public void RestoreLighting(bool zonesOnly)
     {
         lock (_sync)
         {
             var current = Current();   // читаем под замком: профиль не сменится между чтением и записью
-            if (current is not null)
-                ApplyLighting(_store.Current.GetProfile(current.Value.ToString()).Lighting, force: false);
+            if (current is null)
+                return;
+
+            var cfg = _store.Current.GetProfile(current.Value.ToString()).Lighting;
+            if (_engine.IsRunningWith(cfg))
+                _engine.RequestRefresh();
+            else if (!zonesOnly || cfg.Mode is "Static" or "Animation")
+                ApplyLighting(cfg, force: false);
         }
     }
 
@@ -275,42 +285,42 @@ internal sealed class ProfileManager : IDisposable
             return;
         }
 
-        try
-        {
-            _engine.Stop();
-            _lighting.Wake((byte)(cfg.Mode == "Animation" ? 100 : Math.Clamp(cfg.Brightness, 0, 100)));
-            Log.Info($"Подсветка: {cfg.Mode} {cfg.Animation}, яркость {cfg.Brightness} %, " +
-                     $"состояние прошивки после пробуждения: {StateText()}");
+        Log.Info($"Подсветка: {cfg.Mode} {cfg.Animation}, яркость {cfg.Brightness} %.");
 
-            if (cfg.Mode == "Animation")
+        if (cfg.Mode == "Animation")
+        {
+            var animation = AnimationRegistry.Create(cfg.Animation);
+            if (animation is not null)
             {
-                var animation = AnimationRegistry.Create(cfg.Animation);
-                if (animation is null)
-                {
-                    Log.Warn($"Анимация «{cfg.Animation}» не найдена (проверьте имя в настройках профиля).");
-                    return;
-                }
-                _engine.Start(animation, cfg);
+                _engine.Start(animation, cfg);   // сам останавливает прежнюю и готовит клавиатуру
                 return;
             }
+            _engine.Stop();
+            Log.Warn($"Анимация «{cfg.Animation}» не найдена (проверьте имя в настройках профиля).");
+            return;
+        }
 
-            byte brightness = (byte)Math.Clamp(cfg.Brightness, 0, 100);
-
+        _engine.Stop();
+        byte brightness = (byte)Math.Clamp(cfg.Brightness, 0, 100);
+        try
+        {
             if (cfg.Mode == "Static")
             {
-                _lighting.SetBrightness(brightness);   // переводит подсветку в статический режим и задаёт яркость
-                Thread.Sleep(60);
+                _lighting.EnterZoneMode(brightness);
                 for (int zone = 0; zone < 4; zone++)
                 {
                     var (r, g, b) = ParseColor(cfg.Zones[zone]);
-                    _lighting.SetStatic((byte)(1 << zone), r, g, b);
+                    _lighting.WriteZone(zone, r, g, b);
+                    Thread.Sleep(15);
                 }
             }
             else
             {
+                _lighting.Wake(brightness);
                 var (r, g, b) = ParseColor(cfg.EffectColor);
                 _lighting.SetEffect(EffectNumber(cfg.Mode), (byte)cfg.Speed, brightness, (byte)cfg.Direction, r, g, b);
             }
+            Log.Info($"Состояние подсветки в прошивке: {StateText()}");
         }
         catch (AcerWmiException ex)
         {

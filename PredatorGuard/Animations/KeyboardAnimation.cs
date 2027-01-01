@@ -96,9 +96,17 @@ public abstract class KeyboardAnimation
     /// </summary>
     public virtual bool IsIdle => false;
 
+    /// <summary>
+    /// Через сколько мс после текущего кадра картинка изменится в следующий раз. 0 — каждый кадр (по <see cref="TargetFps"/>).
+    /// Если анимация меняется ступенями, верните время до следующей ступени: движок проспит до неё, а не будет считать
+    /// одинаковые кадры. Нажатие клавиши прерывает ожидание сразу.
+    /// </summary>
+    public virtual double NextChangeMs(AnimationContext ctx) => 0;
+
     /// <summary>Параметры по умолчанию (имя → строка). Их можно переопределить в настройках профиля.</summary>
     public virtual IReadOnlyDictionary<string, string> DefaultParameters { get; } = new Dictionary<string, string>();
 
+    /// <summary>Запуск. Параметры лучше прочитать здесь один раз: в кадре это лишний разбор строк.</summary>
     public virtual void OnStart(AnimationContext ctx) { }
 
     /// <summary>Нажата клавиша в зоне <paramref name="zone"/> (0..3 слева направо).</summary>
